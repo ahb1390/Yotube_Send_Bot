@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-// ربات اطلاع‌رسانی یوتیوب به بله - نسخه Enterprise (Chat-Only, Free Plan Optimized)
+// ربات اطلاع‌رسانی یوتیوب به بله - نسخه Admin-Only (Free Plan Optimized)
 // ═══════════════════════════════════════════════════════════════
 
 const CONFIG = {
@@ -7,8 +7,9 @@ const CONFIG = {
   MAX_ADD_BATCH: 20,
   FETCH_TIMEOUT: 8000,
   STATE_KEY: 'bot_state',
-  BACKUP_VERSION: 2,
+  BACKUP_VERSION: 3,
   SESSION_TTL: 300,
+  MAX_VIDEO_STATUS: 500,
 };
 
 export default {
@@ -19,7 +20,6 @@ export default {
       try {
         const update = await request.json();
         
-        // Callback query handler
         if (update.callback_query) {
           await handleCallbackQuery(env, update.callback_query);
           return new Response('OK', { status: 200 });
@@ -31,88 +31,88 @@ export default {
         const text = (update.message.text || '').trim();
         const document = update.message.document;
         
-        // Check session
+        const state = await getState(env);
+        
+        // بررسی وضعیت ادمین
+        const isAdmin = state.adminChatId === chatId;
+        
+        // ورود ادمین با رمز
+        if (!state.adminChatId && text === env.ADMIN_PASS) {
+          state.adminChatId = chatId;
+          await saveState(env, state);
+          await showAdminPanel(env, chatId);
+          return new Response('OK', { status: 200 });
+        }
+        
+        // اگر ادمین نیست، دسترسی رد شود
+        if (!isAdmin) {
+          await sendToBale(env.BALE_TOKEN, chatId, 
+            '❌ *دسترسی غیرمجاز*\n\n' +
+            'این ربات فقط برای ادمین قابل استفاده است.\n' +
+            'اگر ادمین هستید، رمز عبور را ارسال کنید.'
+          );
+          return new Response('OK', { status: 200 });
+        }
+        
+        // Session check برای افزودن کانال
         const session = await getSession(env, chatId);
-        if (session) {
-          if (session.action === 'waiting_channels') {
-            await handleAddChannels(env, chatId, text);
-            await clearSession(env, chatId);
-            return new Response('OK', { status: 200 });
-          }
-        }
-        
-        const isAdmin = await checkAdminStatus(env, chatId);
-        
-        // Admin login
-        if (!isAdmin && text === env.ADMIN_PASS) {
-          await setAdminStatus(env, chatId, true);
-          await showAdminMenu(env, chatId);
+        if (session?.action === 'waiting_channels') {
+          await handleAddChannels(env, chatId, text);
+          await clearSession(env, chatId);
           return new Response('OK', { status: 200 });
         }
         
-        // Public commands
-        if (text === '/start') {
-          await handleStart(env, chatId);
+        // دستورات ادمین
+        if (text === '/panel' || text === '/menu') {
+          await showAdminPanel(env, chatId);
           return new Response('OK', { status: 200 });
         }
         
-        // Admin commands
-        if (isAdmin) {
-          if (text === '/menu' || text === '/admin') {
-            await showAdminMenu(env, chatId);
-            return new Response('OK', { status: 200 });
+        if (text === '/status') {
+          await handleStatus(env, chatId);
+          return new Response('OK', { status: 200 });
+        }
+        
+        if (text === '/add') {
+          await handleAddMode(env, chatId);
+          return new Response('OK', { status: 200 });
+        }
+        
+        if (text.startsWith('/add ')) {
+          await handleAddChannels(env, chatId, text);
+          return new Response('OK', { status: 200 });
+        }
+        
+        if (text === '/list') {
+          await handleListChannels(env, chatId);
+          return new Response('OK', { status: 200 });
+        }
+        
+        if (text.startsWith('/del ')) {
+          await handleDeleteChannel(env, chatId, text);
+          return new Response('OK', { status: 200 });
+        }
+        
+        if (text === '/backup') {
+          await handleBackup(env, chatId);
+          return new Response('OK', { status: 200 });
+        }
+        
+        if (text === '/restore') {
+          const targetDoc = document || update.message.reply_to_message?.document;
+          if (targetDoc) {
+            await handleRestore(env, chatId, targetDoc.file_id);
+          } else {
+            await sendToBale(env.BALE_TOKEN, chatId, 
+              '❌ لطفاً فایل بکاپ را ارسال کنید یا روی آن Reply زده و /restore بزنید.'
+            );
           }
-          
-          if (text === '/status') {
-            await handleStatus(env, chatId);
-            return new Response('OK', { status: 200 });
-          }
-          
-          if (text === '/add') {
-            await handleAddMode(env, chatId);
-            return new Response('OK', { status: 200 });
-          }
-          
-          if (text.startsWith('/add ')) {
-            await handleAddChannels(env, chatId, text);
-            return new Response('OK', { status: 200 });
-          }
-          
-          if (text === '/list') {
-            await handleListChannels(env, chatId);
-            return new Response('OK', { status: 200 });
-          }
-          
-          if (text.startsWith('/del ')) {
-            await handleDeleteChannel(env, chatId, text);
-            return new Response('OK', { status: 200 });
-          }
-          
-          if (text === '/backup') {
-            await handleBackup(env, chatId);
-            return new Response('OK', { status: 200 });
-          }
-          
-          if (text === '/restore') {
-            const targetDoc = document || update.message.reply_to_message?.document;
-            if (targetDoc) {
-              await handleRestore(env, chatId, targetDoc.file_id);
-            } else {
-              await sendToBale(env.BALE_TOKEN, chatId, '❌ لطفاً فایل بکاپ را ارسال کنید یا روی آن Reply زده و /restore بزنید.');
-            }
-            return new Response('OK', { status: 200 });
-          }
-          
-          if (text === '/notify on' || text === '/notify off') {
-            await handleNotifyToggle(env, chatId, text);
-            return new Response('OK', { status: 200 });
-          }
-          
-          if (text === '/logout') {
-            await setAdminStatus(env, chatId, false);
-            await sendToBale(env.BALE_TOKEN, chatId, '🚪 از حالت ادمین خارج شدید.');
-            return new Response('OK', { status: 200 });
-          }
+          return new Response('OK', { status: 200 });
+        }
+        
+        if (text === '/notify on' || text === '/notify off') {
+          await handleNotifyToggle(env, chatId, text);
+          return new Response('OK', { status: 200 });
         }
         
         return new Response('OK', { status: 200 });
@@ -127,8 +127,9 @@ export default {
   
   async scheduled(event, env, ctx) {
     const state = await getState(env);
+    
     if (state.notificationsEnabled === false) return;
-    if (!state.channels.length || !state.subscribers.length) return;
+    if (!state.channels.length || !state.adminChatId) return;
     
     const startIdx = state.lastCheckedIndex || 0;
     const endIdx = Math.min(startIdx + CONFIG.BATCH_SIZE, state.channels.length);
@@ -136,10 +137,9 @@ export default {
     
     let stateChanged = false;
     let subrequestsUsed = 1;
-    const invalidSubs = new Set();
     
     for (const channel of batch) {
-      if (subrequestsUsed >= 45) break;
+      if (subrequestsUsed >= 48) break;
       
       try {
         const info = await fetchChannelInfo(channel.yt_id);
@@ -154,21 +154,24 @@ export default {
         const thumbnailUrl = info.thumbnail || `https://img.youtube.com/vi/${info.last_vid}/hqdefault.jpg`;
         const captionText = buildVideoCaption(channel.name, info, channel.yt_id);
         
-        for (const chatId of state.subscribers) {
-          if (subrequestsUsed >= 48) break;
-          if (invalidSubs.has(chatId)) continue;
-          
+        const keyboard = {
+          inline_keyboard: [
+            [
+              { text: '❌ علاقه ندارم', callback_data: `dislike:${info.last_vid}` },
+              { text: '✅ تماشاش شد', callback_data: `watched:${info.last_vid}` }
+            ]
+          ]
+        };
+        
+        try {
+          await sendPhotoToBale(env.BALE_TOKEN, state.adminChatId, thumbnailUrl, captionText, keyboard);
+          subrequestsUsed++;
+        } catch (photoErr) {
           try {
-            await sendPhotoToBale(env.BALE_TOKEN, chatId, thumbnailUrl, captionText);
+            await sendToBale(env.BALE_TOKEN, state.adminChatId, captionText, keyboard);
             subrequestsUsed++;
-          } catch (photoErr) {
-            try {
-              await sendToBale(env.BALE_TOKEN, chatId, captionText);
-              subrequestsUsed++;
-            } catch (textErr) {
-              subrequestsUsed++;
-              if (textErr.permanent) invalidSubs.add(chatId);
-            }
+          } catch (textErr) {
+            console.error('[SEND ERROR]', textErr);
           }
         }
         
@@ -178,11 +181,6 @@ export default {
       } catch (e) {
         console.error(`[CRON] Error in ${channel.yt_id}:`, e);
       }
-    }
-    
-    if (invalidSubs.size > 0) {
-      state.subscribers = state.subscribers.filter(id => !invalidSubs.has(id));
-      stateChanged = true;
     }
     
     state.lastCheckedIndex = endIdx >= state.channels.length ? 0 : endIdx;
@@ -203,23 +201,35 @@ async function getState(env) {
   const raw = await env.YOUTUBE_BALE_DB.get(CONFIG.STATE_KEY);
   if (!raw) return { 
     channels: [], 
-    subscribers: [], 
+    adminChatId: null,
     lastCheckedIndex: 0, 
     notificationsEnabled: true,
-    lastCronRun: 0
+    lastCronRun: 0,
+    videoStatus: {}
   };
+  
   try { 
     const parsed = JSON.parse(raw);
+    
+    // Migration از نسخه قدیمی (subscribers) به نسخه جدید (adminChatId)
+    if (!parsed.adminChatId && parsed.subscribers?.length > 0) {
+      parsed.adminChatId = parsed.subscribers[0];
+      delete parsed.subscribers;
+    }
+    
     if (parsed.notificationsEnabled === undefined) parsed.notificationsEnabled = true;
     if (parsed.lastCronRun === undefined) parsed.lastCronRun = 0;
+    if (!parsed.videoStatus) parsed.videoStatus = {};
+    
     return parsed; 
   } catch { 
     return { 
       channels: [], 
-      subscribers: [], 
+      adminChatId: null,
       lastCheckedIndex: 0, 
       notificationsEnabled: true,
-      lastCronRun: 0
+      lastCronRun: 0,
+      videoStatus: {}
     }; 
   }
 }
@@ -256,25 +266,6 @@ async function clearSession(env, chatId) {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// Admin Status
-// ═══════════════════════════════════════════════════════════════
-
-async function checkAdminStatus(env, chatId) {
-  const key = `admin_${chatId}`;
-  const val = await env.YOUTUBE_BALE_DB.get(key);
-  return val === 'true';
-}
-
-async function setAdminStatus(env, chatId, isAdmin) {
-  const key = `admin_${chatId}`;
-  if (isAdmin) {
-    await env.YOUTUBE_BALE_DB.put(key, 'true');
-  } else {
-    await env.YOUTUBE_BALE_DB.delete(key);
-  }
-}
-
-// ═══════════════════════════════════════════════════════════════
 // Callback Query Handler
 // ═══════════════════════════════════════════════════════════════
 
@@ -283,39 +274,85 @@ async function handleCallbackQuery(env, callbackQuery) {
   const messageId = callbackQuery.message.message_id;
   const data = callbackQuery.data;
   
-  const isAdmin = await checkAdminStatus(env, chatId);
-  if (!isAdmin) {
+  const state = await getState(env);
+  if (state.adminChatId !== chatId) {
     await answerCallbackQuery(env.BALE_TOKEN, callbackQuery.id, '❌ دسترسی ندارید');
     return;
   }
   
   try {
     if (data === 'menu:main') {
-      await showAdminMenu(env, chatId, messageId);
+      await showAdminPanel(env, chatId, messageId);
       await answerCallbackQuery(env.BALE_TOKEN, callbackQuery.id);
-    } else if (data === 'menu:status') {
+    } 
+    else if (data === 'menu:status') {
       await handleStatus(env, chatId, messageId);
       await answerCallbackQuery(env.BALE_TOKEN, callbackQuery.id);
-    } else if (data === 'menu:add') {
+    } 
+    else if (data === 'menu:add') {
       await handleAddMode(env, chatId);
       await answerCallbackQuery(env.BALE_TOKEN, callbackQuery.id, '📝 آدرس کانال‌ها را ارسال کنید');
-    } else if (data === 'menu:list') {
+    } 
+    else if (data === 'menu:list') {
       await handleListChannels(env, chatId, messageId);
       await answerCallbackQuery(env.BALE_TOKEN, callbackQuery.id);
-    } else if (data.startsWith('del:')) {
-      const channelId = data.substring(4);
-      await handleDeleteChannel(env, chatId, `/del ${channelId}`, messageId);
+    } 
+    else if (data.startsWith('del:')) {
+      const index = parseInt(data.substring(4));
+      if (isNaN(index) || index < 0 || index >= state.channels.length) {
+        await answerCallbackQuery(env.BALE_TOKEN, callbackQuery.id, '❌ کانال یافت نشد');
+        return;
+      }
+      const channelId = state.channels[index].yt_id;
+      state.channels.splice(index, 1);
+      await saveState(env, state);
+      await handleListChannels(env, chatId, messageId);
       await answerCallbackQuery(env.BALE_TOKEN, callbackQuery.id, '✅ حذف شد');
-    } else if (data === 'menu:backup') {
+    } 
+    else if (data === 'menu:backup') {
       await handleBackup(env, chatId);
       await answerCallbackQuery(env.BALE_TOKEN, callbackQuery.id, '📦 در حال ارسال بکاپ...');
-    } else if (data === 'notify:on' || data === 'notify:off') {
-      await handleNotifyToggle(env, chatId, `/notify ${data.split(':')[1]}`, messageId);
+    } 
+    else if (data === 'notify:on' || data === 'notify:off') {
+      state.notificationsEnabled = data === 'notify:on';
+      await saveState(env, state);
+      await showAdminPanel(env, chatId, messageId);
       await answerCallbackQuery(env.BALE_TOKEN, callbackQuery.id);
-    } else if (data === 'menu:logout') {
-      await setAdminStatus(env, chatId, false);
-      await editMessage(env.BALE_TOKEN, chatId, messageId, '🚪 از حالت ادمین خارج شدید.');
-      await answerCallbackQuery(env.BALE_TOKEN, callbackQuery.id);
+    }
+    else if (data.startsWith('dislike:') || data.startsWith('watched:')) {
+      const [action, videoId] = data.split(':');
+      const status = action === 'dislike' ? 'dislike' : 'watched';
+      
+      state.videoStatus[videoId] = status;
+      
+      // محدود کردن اندازه videoStatus
+      const keys = Object.keys(state.videoStatus);
+      if (keys.length > CONFIG.MAX_VIDEO_STATUS) {
+        const toRemove = keys.slice(0, keys.length - CONFIG.MAX_VIDEO_STATUS);
+        toRemove.forEach(k => delete state.videoStatus[k]);
+      }
+      
+      await saveState(env, state);
+      
+      const statusText = status === 'dislike' 
+        ? '\n\n❌ *علاقه‌ای به تماشای این ویدیو نداشتم*' 
+        : '\n\n✅ *این ویدیو را تماشا کردم*';
+      
+      const newText = callbackQuery.message.caption 
+        ? callbackQuery.message.caption + statusText 
+        : callbackQuery.message.text + statusText;
+      
+      await editMessage(
+        env.BALE_TOKEN, 
+        chatId, 
+        messageId, 
+        newText,
+        null // حذف دکمه‌ها بعد از کلیک
+      );
+      
+      await answerCallbackQuery(env.BALE_TOKEN, callbackQuery.id, 
+        status === 'dislike' ? '❌ ثبت شد' : '✅ ثبت شد'
+      );
     }
   } catch (e) {
     console.error('[CALLBACK ERROR]', e);
@@ -327,33 +364,14 @@ async function handleCallbackQuery(env, callbackQuery) {
 // Admin Commands
 // ═══════════════════════════════════════════════════════════════
 
-async function handleStart(env, chatId) {
-  const state = await getState(env);
-  if (!state.subscribers.includes(chatId)) {
-    state.subscribers.push(chatId);
-    await saveState(env, state);
-  }
-  
-  const text = 
-    '✅ *ربات با موفقیت فعال شد!*\n\n' +
-    'به محض انتشار ویدیو جدید در کانال‌های ثبت‌شده، به شما اطلاع خواهیم داد.\n\n' +
-    '🎬 *ویژگی‌ها:*\n' +
-    '• ارسال تامنیل ویدیو\n' +
-    '• نمایش مدت زمان ویدیو\n' +
-    '• اطلاع‌رسانی فوری\n\n' +
-    '💡 اگر ادمین هستید، رمز عبور را ارسال کنید.';
-  
-  await sendToBale(env.BALE_TOKEN, chatId, text);
-}
-
-async function showAdminMenu(env, chatId, messageId = null) {
+async function showAdminPanel(env, chatId, messageId = null) {
   const state = await getState(env);
   const text = 
-    '👑 *پنل مدیریت*\n' +
-    '━━━━━━━━━━━━━━━━━━━━\n' +
-    `📺 کانال‌ها: ${state.channels.length}\n` +
-    `👥 کاربران: ${state.subscribers.length}\n` +
-    `🔔 اعلان‌ها: ${state.notificationsEnabled ? '✅ روشن' : '❌ خاموش'}\n\n` +
+    '👑 *پنل مدیریت ربات*\n' +
+    '━━━━━━━━━━━━━━━━━━━━\n\n' +
+    `📺 کانال‌ها: *${state.channels.length}*\n` +
+    `🔔 اعلان‌ها: ${state.notificationsEnabled ? '✅ روشن' : '❌ خاموش'}\n` +
+    `🎬 ویدیوهای ثبت‌شده: *${Object.keys(state.videoStatus).length}*\n\n` +
     'یکی از گزینه‌ها را انتخاب کنید:';
   
   const keyboard = {
@@ -367,11 +385,10 @@ async function showAdminMenu(env, chatId, messageId = null) {
         { text: '📦 بکاپ', callback_data: 'menu:backup' }
       ],
       [
-        { text: state.notificationsEnabled ? '🔕 خاموش کردن اعلان' : '🔔 روشن کردن اعلان', 
-          callback_data: state.notificationsEnabled ? 'notify:off' : 'notify:on' }
-      ],
-      [
-        { text: '🚪 خروج از ادمین', callback_data: 'menu:logout' }
+        { 
+          text: state.notificationsEnabled ? '🔕 خاموش کردن اعلان' : '🔔 روشن کردن اعلان', 
+          callback_data: state.notificationsEnabled ? 'notify:off' : 'notify:on' 
+        }
       ]
     ]
   };
@@ -413,9 +430,9 @@ async function handleStatus(env, chatId, messageId = null) {
     `💾 وضعیت KV: ${kvStatus}\n` +
     `🔗 وضعیت Webhook: ${webhookStatus}\n` +
     `🌐 آدرس Webhook:\n\`${webhookUrl}\`\n\n` +
-    `📺 تعداد کانال‌ها: ${state.channels.length}\n` +
-    `👥 تعداد کاربران: ${state.subscribers.length}\n` +
-    `🔔 اعلان‌ها: ${state.notificationsEnabled ? '✅ روشن' : '❌ خاموش'}\n\n` +
+    `📺 تعداد کانال‌ها: *${state.channels.length}*\n` +
+    `🔔 اعلان‌ها: ${state.notificationsEnabled ? '✅ روشن' : '❌ خاموش'}\n` +
+    `🎬 ویدیوهای ثبت‌شده: *${Object.keys(state.videoStatus).length}*\n\n` +
     `⏰ آخرین اجرای Cron:\n${lastCron}\n\n` +
     `📍 ایندکس فعلی: ${state.lastCheckedIndex || 0}`;
   
@@ -543,8 +560,8 @@ async function handleListChannels(env, chatId, messageId = null) {
       `${i + 1}. *${c.name}*\n\`${c.yt_id}\``
     ).join('\n\n');
   
-  const buttons = state.channels.slice(0, 50).map(c => [
-    { text: `❌ حذف ${c.name.substring(0, 20)}`, callback_data: `del:${c.yt_id}` }
+  const buttons = state.channels.slice(0, 50).map((c, i) => [
+    { text: `❌ حذف ${c.name.substring(0, 20)}`, callback_data: `del:${i}` }
   ]);
   
   buttons.push([{ text: '🔙 بازگشت به منو', callback_data: 'menu:main' }]);
@@ -558,7 +575,7 @@ async function handleListChannels(env, chatId, messageId = null) {
   }
 }
 
-async function handleDeleteChannel(env, chatId, text, messageId = null) {
+async function handleDeleteChannel(env, chatId, text) {
   const id = text.replace('/del', '').trim();
   if (!id) {
     await sendToBale(env.BALE_TOKEN, chatId, '❌ آیدی کانال را وارد کنید.');
@@ -574,26 +591,17 @@ async function handleDeleteChannel(env, chatId, text, messageId = null) {
   
   state.channels = state.channels.filter(c => c.yt_id !== id);
   await saveState(env, state);
-  
-  if (messageId) {
-    await handleListChannels(env, chatId, messageId);
-  } else {
-    await sendToBale(env.BALE_TOKEN, chatId, `✅ کانال "${exists.name}" حذف شد.`);
-  }
+  await sendToBale(env.BALE_TOKEN, chatId, `✅ کانال "${exists.name}" حذف شد.`);
 }
 
-async function handleNotifyToggle(env, chatId, text, messageId = null) {
+async function handleNotifyToggle(env, chatId, text) {
   const state = await getState(env);
   const enable = text.includes('on');
   state.notificationsEnabled = enable;
   await saveState(env, state);
   
-  if (messageId) {
-    await showAdminMenu(env, chatId, messageId);
-  } else {
-    const statusText = enable ? '🔔 اعلان‌ها روشن شدند' : '🔕 اعلان‌ها خاموش شدند';
-    await sendToBale(env.BALE_TOKEN, chatId, statusText);
-  }
+  const statusText = enable ? '🔔 اعلان‌ها روشن شدند' : '🔕 اعلان‌ها خاموش شدند';
+  await sendToBale(env.BALE_TOKEN, chatId, statusText);
 }
 
 async function handleBackup(env, chatId) {
@@ -625,7 +633,7 @@ async function handleBackup(env, chatId) {
     
     await sendToBale(env.BALE_TOKEN, chatId, '✅ بکاپ با موفقیت ارسال شد.');
   } catch (e) {
-    console.error(e);
+    console.error('[BACKUP ERROR]', e);
     await sendToBale(env.BALE_TOKEN, chatId, `❌ خطا در بکاپ: ${e.message}`);
   }
 }
@@ -654,10 +662,10 @@ async function handleRestore(env, chatId, fileId) {
       `✅ بکاپ با موفقیت بازیابی شد.\n` +
       `📅 تاریخ بکاپ: ${new Date(backup.timestamp).toLocaleString('fa-IR')}\n` +
       `📺 تعداد کانال‌ها: ${backup.data.channels.length}\n` +
-      `👥 تعداد کاربران: ${backup.data.subscribers.length}`
+      `🎬 ویدیوهای ثبت‌شده: ${Object.keys(backup.data.videoStatus || {}).length}`
     );
   } catch (e) {
-    console.error(e);
+    console.error('[RESTORE ERROR]', e);
     await sendToBale(env.BALE_TOKEN, chatId, `❌ خطا در بازیابی: ${e.message}`);
   }
 }
