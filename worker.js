@@ -15,6 +15,7 @@ const CONFIG = {
   CRON_INTERVAL: 300000,
   PAGE_SIZE: 10,
   MAX_JOB_ATTEMPTS: 5,
+  MAX_RESTORE_ATTEMPTS: 5,
   RETRY_BASE_DELAY_MS: 60000,
   RETRY_MAX_DELAY_MS: 3600000,
   SHARD_SIZE: 50,
@@ -58,6 +59,7 @@ const KV_KEYS = {
 const QUEUE_NAMES = {
   DELIVERY: 'delivery_jobs',
   FAILED: 'failed_jobs',
+  FAILED_RESTORES: 'failed_restores',
   BULK_ADD: 'bulk_add_jobs',
   RESTORE: 'restore_jobs',
 };
@@ -525,6 +527,7 @@ async function enqueueToShardQueue(env, queueName, id) {
     hasPending: false,
     headShard: 0,
     tailShard: 0,
+    scanShard: 0,
     count: 0,
     shardSize: CONFIG.SHARD_SIZE
   };
@@ -551,7 +554,10 @@ async function enqueueToShardQueue(env, queueName, id) {
   meta.tailShard = Math.max(meta.tailShard || 0, targetShard);
   if (!meta.hasPending) {
     meta.headShard = Math.min(meta.headShard ?? targetShard, targetShard);
+    meta.scanShard = meta.headShard;
     meta.hasPending = true;
+  } else if (!Number.isInteger(meta.scanShard) || meta.scanShard < meta.headShard || meta.scanShard > meta.tailShard) {
+    meta.scanShard = meta.headShard;
   }
   meta.count = (meta.count || 0) + 1;
   await saveQueueMeta(env, queueName, meta);
@@ -589,56 +595,82 @@ async function removeFromShardQueue(env, queueName, id, knownShard = null) {
   }
   if (head > tail) {
     meta.headShard = tail;
+    meta.scanShard = tail;
     meta.hasPending = false;
     meta.count = 0;
   } else {
     meta.headShard = head;
+    if (!Number.isInteger(meta.scanShard) || meta.scanShard < head || meta.scanShard > tail) {
+      meta.scanShard = head;
+    }
     meta.hasPending = true;
   }
   await saveQueueMeta(env, queueName, meta);
   return true;
 }
 
+// Rotating cursor across shards so deferred jobs in head shards never starve newer ready shards
 async function getNextShardQueueEntries(env, queueName, maxShards = 2) {
   const meta = await getQueueMeta(env, queueName);
   if (!meta || !meta.hasPending) {
-    return { entries: [], meta: meta || { hasPending: false, count: 0, headShard: 0, tailShard: 0 } };
+    return { entries: [], meta: meta || { hasPending: false, count: 0, headShard: 0, tailShard: 0, scanShard: 0 } };
   }
 
-  const entries = [];
-  let head = meta.headShard || 0;
-  const tail = meta.tailShard || 0;
-  let metaDirty = false;
-  let shardsChecked = 0;
+  let head = Number.isInteger(meta.headShard) ? meta.headShard : 0;
+  const tail = Number.isInteger(meta.tailShard) ? meta.tailShard : 0;
+  if (head > tail) {
+    meta.headShard = tail;
+    meta.scanShard = tail;
+    meta.hasPending = false;
+    meta.count = 0;
+    await saveQueueMeta(env, queueName, meta);
+    return { entries: [], meta };
+  }
 
-  while (head <= tail && shardsChecked < maxShards) {
-    const items = await getQueueShard(env, queueName, head);
-    shardsChecked++;
+  const prevScanShard = Number.isInteger(meta.scanShard) ? meta.scanShard : head;
+  const startShard = (prevScanShard < head || prevScanShard > tail) ? head : prevScanShard;
+  const totalShards = tail - head + 1;
+  const limit = Math.min(Math.max(1, maxShards), totalShards);
+
+  const entries = [];
+  const emptyObserved = new Set();
+  let metaDirty = startShard !== prevScanShard;
+
+  for (let step = 0; step < limit; step++) {
+    const s = head + ((startShard - head + step) % totalShards);
+    const items = await getQueueShard(env, queueName, s);
     if (items.length === 0) {
-      head++;
+      emptyObserved.add(s);
       metaDirty = true;
       continue;
     }
     for (const id of items) {
-      entries.push({ id, shard: head });
+      entries.push({ id, shard: s });
     }
-    head++;
+  }
+
+  // Advance headShard only past shards confirmed empty
+  let newHead = head;
+  while (newHead <= tail && emptyObserved.has(newHead)) {
+    newHead++;
+  }
+
+  if (newHead > tail) {
+    meta.headShard = tail;
+    meta.scanShard = tail;
+    meta.hasPending = false;
+    meta.count = 0;
+    metaDirty = true;
+  } else {
+    const nextCursor = head + ((startShard - head + limit) % totalShards);
+    meta.headShard = newHead;
+    meta.scanShard = (nextCursor < newHead || nextCursor > tail) ? newHead : nextCursor;
+    if (meta.scanShard !== prevScanShard || newHead !== head) {
+      metaDirty = true;
+    }
   }
 
   if (metaDirty) {
-    let newHead = meta.headShard || 0;
-    while (newHead <= tail) {
-      const check = await getQueueShard(env, queueName, newHead);
-      if (check.length > 0) break;
-      newHead++;
-    }
-    if (newHead > tail) {
-      meta.headShard = tail;
-      meta.hasPending = false;
-      meta.count = 0;
-    } else {
-      meta.headShard = newHead;
-    }
     await saveQueueMeta(env, queueName, meta);
   }
 
@@ -851,14 +883,35 @@ async function getYTChannelBatch(env, ytIds) {
 // ═══════════════════════════════════════════════════════════════
 // Delivery Job Management (Sharded Index + Legacy Migration Support)
 // ═══════════════════════════════════════════════════════════════
+// Strictly distinguishes: missing (KV returned null), corrupt (invalid JSON/shape), and ok.
+// Throws if KV.get itself fails so callers pause without skipping the record!
+async function readKvRecordStrict(env, key) {
+  const raw = await env.YOUTUBE_BALE_DB.get(key);
+  if (raw === null || raw === undefined) {
+    return { status: 'missing' };
+  }
+  try {
+    const value = JSON.parse(raw);
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      return { status: 'corrupt', error: 'Invalid record shape' };
+    }
+    return { status: 'ok', value };
+  } catch (e) {
+    return { status: 'corrupt', error: sanitizeError(e, env) };
+  }
+}
+
 function normalizeDeliveryJob(job) {
   if (!job || typeof job !== 'object') return null;
   if (job.attempts === undefined) job.attempts = 0;
+  if (job.kvReadAttempts === undefined) job.kvReadAttempts = 0;
   if (job.nextAttemptAt === undefined) job.nextAttemptAt = 0;
   if (job.ownerNotified === undefined) job.ownerNotified = false;
   if (job.sentCount === undefined) job.sentCount = 0;
   if (job.skippedCount === undefined) job.skippedCount = 0;
+  if (job.corruptCount === undefined) job.corruptCount = 0;
   if (job.permanentFailedCount === undefined) job.permanentFailedCount = 0;
+  if (job.ambiguousRecipient === undefined) job.ambiguousRecipient = null;
   if (job.lastError === undefined) job.lastError = null;
   if (job.status === undefined) job.status = 'pending';
 
@@ -2829,7 +2882,12 @@ async function getRestoreJob(env, jobId) {
   const raw = await env.YOUTUBE_BALE_DB.get(KV_KEYS.RESTORE_JOB(jobId));
   if (!raw) return null;
   try {
-    return JSON.parse(raw);
+    const job = JSON.parse(raw);
+    if (!job || typeof job !== 'object') return null;
+    if (job.attempts === undefined) job.attempts = 0;
+    if (job.nextAttemptAt === undefined) job.nextAttemptAt = 0;
+    if (job.ownerNotified === undefined) job.ownerNotified = false;
+    return job;
   } catch {
     return null;
   }
@@ -2841,15 +2899,20 @@ async function saveRestoreJob(env, job) {
 }
 
 function buildRestoreSummaryText(job) {
-  const statusLabel = job.status === 'completed'
-    ? '✅ تکمیل‌شده'
-    : (job.status === 'failed' ? '❌ ناموفق' : '⏳ در حال بازیابی');
+  const statusMap = {
+    completed: '✅ تکمیل‌شده',
+    failed: '❌ ناموفق',
+    retry_wait: '⏳ در انتظار تلاش مجدد',
+    pending: '⏳ در حال بازیابی'
+  };
+  const statusLabel = statusMap[job.status] || '⏳ در حال بازیابی';
   let text =
     '📦 *وضعیت بازیابی بکاپ*\n' +
     '━━━━━━━━━━━━━━━━━━━━\n\n' +
     `وضعیت: *${statusLabel}*\n` +
     `نسخه فایل: *${job.backupVersion}*\n` +
     `پیشرفت: *${job.appliedOps}* از *${job.totalOps}*\n` +
+    `تلاش‌ها: *${job.attempts || 0}*\n` +
     `📺 کانال‌ها: *${job.counts.channels}*\n` +
     `👥 مشترکان: *${job.counts.friends}*\n` +
     `👔 مدیران: *${job.counts.admins}*\n` +
@@ -2860,6 +2923,12 @@ function buildRestoreSummaryText(job) {
   }
   if (job.status === 'pending') {
     text += '\nℹ️ باقی رکوردها به‌صورت خودکار در اجرای بعدی Cron بازیابی می‌شوند.';
+  } else if (job.status === 'retry_wait') {
+    const nextStr = job.nextAttemptAt ? new Date(job.nextAttemptAt).toLocaleString('fa-IR') : 'اجرای بعدی';
+    text += `\n⚠️ خطای موقت رخ داد؛ بازیابی از همان آیتم در ${nextStr} ادامه می‌یابد.`;
+    if (job.lastError) {
+      text += `\nدلیل: ${escapeMarkdown(job.lastError)}`;
+    }
   } else if (job.status === 'failed' && job.lastError) {
     text += `\n⚠️ خطا: ${escapeMarkdown(job.lastError)}\nداده‌های قبلی حذف نشده‌اند.`;
   }
@@ -2911,6 +2980,9 @@ async function createRestoreJob(env, chatId, validated) {
     totalChunks,
     chunkIndex: 0,
     itemIndex: 0,
+    attempts: 0,
+    nextAttemptAt: 0,
+    ownerNotified: false,
     counts: {
       channels: validated.channels.length,
       friends: validated.friends.length,
@@ -2928,17 +3000,44 @@ async function createRestoreJob(env, chatId, validated) {
   return job;
 }
 
+async function markRestoreJobError(env, job, err, isPermanent = false) {
+  const safeMsg = sanitizeError(err, env);
+  job.attempts = (job.attempts || 0) + 1;
+  job.lastError = safeMsg;
+
+  if (isPermanent || job.attempts >= CONFIG.MAX_RESTORE_ATTEMPTS) {
+    job.status = 'failed';
+    job.nextAttemptAt = 0;
+  } else {
+    job.status = 'retry_wait';
+    job.nextAttemptAt = Date.now() + computeRetryDelayMs(job.attempts);
+  }
+
+  try {
+    await saveRestoreJob(env, job);
+  } catch (saveErr) {
+    console.error('[RESTORE_JOB_SAVE_ERROR]', sanitizeError(saveErr, env));
+  }
+  return job;
+}
+
 async function processRestoreJob(env, job, maxOps = CONFIG.RESTORE_BATCH_SIZE) {
   let processedNow = 0;
+  job.status = 'pending';
 
   while (processedNow < maxOps && job.chunkIndex < job.totalChunks) {
     const chunkKey = KV_KEYS.RESTORE_CHUNK(job.id, job.chunkIndex);
-    const chunkRaw = await env.YOUTUBE_BALE_DB.get(chunkKey);
-    if (!chunkRaw) {
-      job.status = 'failed';
-      job.lastError = `Chunk ${job.chunkIndex} missing during restore`;
-      await saveRestoreJob(env, job);
-      return job;
+    let chunkRaw;
+    try {
+      chunkRaw = await env.YOUTUBE_BALE_DB.get(chunkKey);
+    } catch (readErr) {
+      return await markRestoreJobError(env, job, readErr, false);
+    }
+
+    if (chunkRaw === null || chunkRaw === undefined) {
+      const err = new Error(`Chunk ${job.chunkIndex} missing during restore`);
+      err.permanent = true;
+      return await markRestoreJobError(env, job, err, true);
     }
 
     let chunk;
@@ -2946,10 +3045,8 @@ async function processRestoreJob(env, job, maxOps = CONFIG.RESTORE_BATCH_SIZE) {
       chunk = JSON.parse(chunkRaw);
       if (!Array.isArray(chunk)) throw new Error('Invalid restore chunk');
     } catch (e) {
-      job.status = 'failed';
-      job.lastError = sanitizeError(e, env);
-      await saveRestoreJob(env, job);
-      return job;
+      e.permanent = true;
+      return await markRestoreJobError(env, job, e, true);
     }
 
     while (job.itemIndex < chunk.length && processedNow < maxOps) {
@@ -2986,20 +3083,29 @@ async function processRestoreJob(env, job, maxOps = CONFIG.RESTORE_BATCH_SIZE) {
           existingConfig.channelScanPageIndex = 0;
           existingConfig.channelScanListComplete = false;
           await saveConfig(env, existingConfig);
+        } else {
+          const unknownErr = new Error(`Unknown restore op: ${String(op.type)}`);
+          unknownErr.permanent = true;
+          throw unknownErr;
         }
         job.itemIndex++;
         job.appliedOps++;
+        job.attempts = 0;
+        job.nextAttemptAt = 0;
+        job.lastError = null;
         processedNow++;
       } catch (e) {
-        job.status = 'failed';
-        job.lastError = sanitizeError(e, env);
-        await saveRestoreJob(env, job);
-        return job;
+        return await markRestoreJobError(env, job, e, Boolean(e && e.permanent));
       }
     }
 
     if (job.itemIndex >= chunk.length) {
-      await env.YOUTUBE_BALE_DB.delete(chunkKey);
+      try {
+        await env.YOUTUBE_BALE_DB.delete(chunkKey);
+      } catch (delErr) {
+        // Keep itemIndex at chunk.length so next retry only deletes the chunk without re-running ops
+        return await markRestoreJobError(env, job, delErr, false);
+      }
       job.chunkIndex++;
       job.itemIndex = 0;
     }
@@ -3009,40 +3115,95 @@ async function processRestoreJob(env, job, maxOps = CONFIG.RESTORE_BATCH_SIZE) {
     job.status = 'completed';
     job.completedAt = Date.now();
     job.lastError = null;
+    job.attempts = 0;
+    job.nextAttemptAt = 0;
     await saveRestoreJob(env, job);
-    await removeFromShardQueue(env, QUEUE_NAMES.RESTORE, job.id);
   } else {
+    job.status = 'pending';
     await saveRestoreJob(env, job);
   }
 
   return job;
 }
 
+async function notifyOwnerRestoreFinishedOnce(env, job, budget = null) {
+  if (job.ownerNotified || !job.requestedBy) return;
+  if (budget && !budget.canAfford(1)) return;
+  try {
+    await sendToBale(env.BALE_TOKEN, job.requestedBy, buildRestoreSummaryText(job), null, budget);
+    job.ownerNotified = true;
+    await saveRestoreJob(env, job);
+  } catch (notifyErr) {
+    if (notifyErr && notifyErr.isBudgetExhausted) return;
+    if (notifyErr && notifyErr.recipientPermanent) {
+      job.ownerNotified = true;
+      await saveRestoreJob(env, job).catch(() => {});
+    }
+    console.error('[RESTORE_NOTIFY_ERROR]', sanitizeError(notifyErr, env));
+  }
+}
+
 async function processPendingRestoreJobs(env, budget = null) {
-  const { entries } = await getNextShardQueueEntries(env, QUEUE_NAMES.RESTORE, 1);
+  const { entries } = await getNextShardQueueEntries(env, QUEUE_NAMES.RESTORE, 2);
   if (entries.length === 0) return false;
 
+  const now = Date.now();
   let configMayHaveChanged = false;
   for (const entry of entries) {
     const job = await getRestoreJob(env, entry.id);
-    if (!job || job.status === 'completed') {
+    if (!job) {
       await removeFromShardQueue(env, QUEUE_NAMES.RESTORE, entry.id, entry.shard);
       continue;
     }
-    if (job.status === 'failed') {
+
+    if (job.status === 'completed') {
+      if (!job.ownerNotified && job.requestedBy) {
+        await notifyOwnerRestoreFinishedOnce(env, job, budget);
+      }
+      if (job.ownerNotified || !job.requestedBy) {
+        await removeFromShardQueue(env, QUEUE_NAMES.RESTORE, entry.id, entry.shard);
+      }
       continue;
     }
 
-    await processRestoreJob(env, job, CONFIG.RESTORE_BATCH_SIZE);
-    if (job.status === 'completed') {
-      configMayHaveChanged = true;
+    if (job.status === 'failed') {
+      if (!job.ownerNotified && job.requestedBy) {
+        await notifyOwnerRestoreFinishedOnce(env, job, budget);
+      }
+      if (job.ownerNotified || !job.requestedBy) {
+        await enqueueToShardQueue(env, QUEUE_NAMES.FAILED_RESTORES, job.id);
+        await removeFromShardQueue(env, QUEUE_NAMES.RESTORE, entry.id, entry.shard);
+      }
+      continue;
     }
 
-    if ((job.status === 'completed' || job.status === 'failed') && job.requestedBy && (!budget || budget.canAfford(1))) {
-      try {
-        await sendToBale(env.BALE_TOKEN, job.requestedBy, buildRestoreSummaryText(job), null, budget);
-      } catch (notifyErr) {
-        console.error('[RESTORE_NOTIFY_ERROR]', sanitizeError(notifyErr, env));
+    if (job.status === 'retry_wait' && job.nextAttemptAt && job.nextAttemptAt > now) {
+      continue;
+    }
+
+    try {
+      await processRestoreJob(env, job, CONFIG.RESTORE_BATCH_SIZE);
+    } catch (saveErr) {
+      // Do not claim completion if saving job progress itself failed
+      console.error('[RESTORE_SAVE_ERROR]', sanitizeError(saveErr, env));
+      continue;
+    }
+
+    if (job.status === 'completed') {
+      configMayHaveChanged = true;
+      if (!job.ownerNotified && job.requestedBy) {
+        await notifyOwnerRestoreFinishedOnce(env, job, budget);
+      }
+      if (job.ownerNotified || !job.requestedBy) {
+        await removeFromShardQueue(env, QUEUE_NAMES.RESTORE, entry.id, entry.shard);
+      }
+    } else if (job.status === 'failed') {
+      if (!job.ownerNotified && job.requestedBy) {
+        await notifyOwnerRestoreFinishedOnce(env, job, budget);
+      }
+      if (job.ownerNotified || !job.requestedBy) {
+        await enqueueToShardQueue(env, QUEUE_NAMES.FAILED_RESTORES, job.id);
+        await removeFromShardQueue(env, QUEUE_NAMES.RESTORE, entry.id, entry.shard);
       }
     }
   }
@@ -3062,7 +3223,7 @@ async function showRestoreStatus(env, chatId, jobId, messageId = null) {
   }
 
   const buttons = [];
-  if (job.status === 'pending') {
+  if (job.status === 'pending' || job.status === 'retry_wait') {
     buttons.push([{ text: '🔄 بروزرسانی وضعیت', callback_data: `restore:status:${job.id}` }]);
   }
   buttons.push([{ text: '🔙 بازگشت به منو', callback_data: 'menu:main' }]);
@@ -3076,7 +3237,41 @@ async function showRestoreStatus(env, chatId, jobId, messageId = null) {
   }
 }
 
+async function showFailedRestoresMenu(env, chatId, page = 0, messageId = null) {
+  const pageInfo = await listShardQueuePage(env, QUEUE_NAMES.FAILED_RESTORES, page, CONFIG.PAGE_SIZE);
+  let text =
+    '⚠️ *بازیابی‌های ناموفق*\n' +
+    '━━━━━━━━━━━━━━━━━━━━\n\n';
+  const buttons = [];
+  if (pageInfo.ids.length === 0) {
+    text += '✅ هیچ بازیابی ناموفقی وجود ندارد.\n';
+  } else {
+    text += `📄 صفحه ${pageInfo.page + 1}${pageInfo.hasNext ? ' (صفحات بیشتر موجود است)' : ' (پایان فهرست)'}\n\n`;
+    for (const jobId of pageInfo.ids) {
+      const job = await getRestoreJob(env, jobId);
+      if (!job) continue;
+      text += `📦 \`${escapeMarkdown(job.id)}\` (v${job.backupVersion})\n`;
+      text += `   پیشرفت: ${job.appliedOps}/${job.totalOps} | تلاش‌ها: ${job.attempts || 0}\n`;
+      if (job.lastError) text += `   خطا: ${escapeMarkdown(String(job.lastError).slice(0, 80))}\n`;
+      text += '\n';
+      buttons.push([{ text: `🔎 جزئیات ${job.id}`, callback_data: `restore:status:${job.id}` }]);
+    }
+  }
+  const navButtons = [];
+  if (pageInfo.hasPrev) navButtons.push({ text: '◀️ قبلی', callback_data: `restore:failed:${pageInfo.page - 1}` });
+  if (pageInfo.hasNext) navButtons.push({ text: 'بعدی ▶️', callback_data: `restore:failed:${pageInfo.page + 1}` });
+  if (navButtons.length > 0) buttons.push(navButtons);
+  buttons.push([{ text: '🔙 بازگشت', callback_data: 'menu:backup' }]);
+  const keyboard = { inline_keyboard: buttons };
+  if (messageId) {
+    await editMessage(env.BALE_TOKEN, chatId, messageId, text, keyboard);
+  } else {
+    await sendToBale(env.BALE_TOKEN, chatId, text, keyboard);
+  }
+}
+
 async function showBackupMenu(env, chatId, messageId = null) {
+  const failedRestoreMeta = await getQueueMeta(env, QUEUE_NAMES.FAILED_RESTORES);
   const text = 
     '📦 *بکاپ و بازیابی*\n' +
     '━━━━━━━━━━━━━━━━━━━━\n\n' +
@@ -3084,12 +3279,14 @@ async function showBackupMenu(env, chatId, messageId = null) {
     '• رمز عبور، نشست‌ها، اطلاعات بازخورد و تاریخچه کپی در بکاپ ذخیره نمی‌شوند\n' +
     '• برای بازیابی، فایل بکاپ را ارسال کنید';
   
-  const keyboard = {
-    inline_keyboard: [
-      [{ text: '📥 تهیه بکاپ', callback_data: 'backup:create' }],
-      [{ text: '🔙 بازگشت', callback_data: 'menu:main' }]
-    ]
-  };
+  const buttons = [
+    [{ text: '📥 تهیه بکاپ', callback_data: 'backup:create' }]
+  ];
+  if (failedRestoreMeta && failedRestoreMeta.hasPending && failedRestoreMeta.count > 0) {
+    buttons.push([{ text: `⚠️ بازیابی‌های ناموفق (${failedRestoreMeta.count})`, callback_data: 'restore:failed:0' }]);
+  }
+  buttons.push([{ text: '🔙 بازگشت', callback_data: 'menu:main' }]);
+  const keyboard = { inline_keyboard: buttons };
   
   if (messageId) {
     await editMessage(env.BALE_TOKEN, chatId, messageId, text, keyboard);
@@ -3213,7 +3410,7 @@ async function handleRestore(env, chatId, fileId) {
     await processRestoreJob(env, job, CONFIG.RESTORE_BATCH_SIZE);
     
     const buttons = [];
-    if (job.status === 'pending') {
+    if (job.status === 'pending' || job.status === 'retry_wait') {
       buttons.push([{ text: '🔄 وضعیت بازیابی', callback_data: `restore:status:${job.id}` }]);
     }
     buttons.push([{ text: '🔙 بازگشت به منو', callback_data: 'menu:main' }]);
@@ -3224,6 +3421,15 @@ async function handleRestore(env, chatId, fileId) {
       buildRestoreSummaryText(job),
       { inline_keyboard: buttons }
     );
+    
+    if (job.status === 'completed' || job.status === 'failed') {
+      job.ownerNotified = true;
+      await saveRestoreJob(env, job).catch(() => {});
+      if (job.status === 'failed') {
+        await enqueueToShardQueue(env, QUEUE_NAMES.FAILED_RESTORES, job.id);
+      }
+      await removeFromShardQueue(env, QUEUE_NAMES.RESTORE, job.id);
+    }
     
   } catch (e) {
     const safeMsg = sanitizeError(e, env);
@@ -3238,27 +3444,47 @@ async function handleRestore(env, chatId, fileId) {
 async function showFailedJobsMenu(env, chatId, page = 0, messageId = null) {
   const pageInfo = await listShardQueuePage(env, QUEUE_NAMES.FAILED, page, CONFIG.PAGE_SIZE);
   let text =
-    '⚠️ *کارهای ارسال ناموفق*\n' +
+    '⚠️ *کارهای ناموفق و نیازمند بررسی*\n' +
     '━━━━━━━━━━━━━━━━━━━━\n\n';
 
   const buttons = [];
   if (pageInfo.ids.length === 0) {
-    text += '✅ هیچ کار ناموفقی وجود ندارد.\n';
+    text += '✅ هیچ کار ناموفق یا نیازمند بررسی وجود ندارد.\n';
   } else {
     text += `📄 صفحه ${pageInfo.page + 1}${pageInfo.hasNext ? ' (صفحات بیشتر موجود است)' : ' (پایان فهرست)'}\n\n`;
     for (const jobId of pageInfo.ids) {
       const job = await getDeliveryJob(env, jobId);
       if (!job) continue;
-      text += `🎬 \`${escapeMarkdown(job.videoId || job.id)}\` (${escapeMarkdown(job.mode || job.plan || '?')})\n`;
-      text += `   تلاش‌ها: ${job.attempts || 0} | ارسال‌شده: ${job.sentCount || 0}\n`;
-      if (job.lastError) {
-        text += `   خطا: ${escapeMarkdown(String(job.lastError).slice(0, 80))}\n`;
+      if (job.status === 'needs_review') {
+        const amb = job.ambiguousRecipient || {};
+        text += `🟠 *نیازمند بررسی (ارسال مبهم)* \`${escapeMarkdown(job.videoId || job.id)}\` (${escapeMarkdown(job.mode || job.plan || '?')})\n`;
+        if (amb.chatId) {
+          text += `   گیرنده: \`${escapeMarkdown(amb.chatId)}\`\n`;
+        }
+        text += `   وضعیت: احتمال ارسال قبلی وجود دارد (Timeout/خطای شبکه)\n`;
+        if (job.lastError) {
+          text += `   دلیل: ${escapeMarkdown(String(job.lastError).slice(0, 80))}\n`;
+        }
+        text += '\n';
+        buttons.push([
+          { text: `🔁 تلاش مجدد ${job.id}`, callback_data: `jobs:confirm_retry:${job.id}` },
+          { text: '⏭ عبور از گیرنده', callback_data: `jobs:skip:${job.id}` }
+        ]);
+        buttons.push([
+          { text: `🗑 حذف ${job.id}`, callback_data: `jobs:dismiss:${job.id}` }
+        ]);
+      } else {
+        text += `🎬 \`${escapeMarkdown(job.videoId || job.id)}\` (${escapeMarkdown(job.mode || job.plan || '?')})\n`;
+        text += `   تلاش‌ها: ${job.attempts || 0} | ارسال‌شده: ${job.sentCount || 0}\n`;
+        if (job.lastError) {
+          text += `   خطا: ${escapeMarkdown(String(job.lastError).slice(0, 80))}\n`;
+        }
+        text += '\n';
+        buttons.push([
+          { text: `🔁 تلاش مجدد ${job.id}`, callback_data: `jobs:retry:${job.id}` },
+          { text: '🗑 حذف', callback_data: `jobs:dismiss:${job.id}` }
+        ]);
       }
-      text += '\n';
-      buttons.push([
-        { text: `🔁 تلاش مجدد ${job.id}`, callback_data: `jobs:retry:${job.id}` },
-        { text: '🗑 حذف', callback_data: `jobs:dismiss:${job.id}` }
-      ]);
     }
   }
 
@@ -3407,6 +3633,21 @@ async function runCron(env) {
           continue;
         }
 
+        // Skip channels waiting for RSS retry backoff or marked permanently broken (without touching last_vid)
+        const scanNow = Date.now();
+        if (channel.rssPermanentError) {
+          pageIndex++;
+          config.channelScanPageIndex = pageIndex;
+          configDirty = true;
+          continue;
+        }
+        if (channel.rssNextAttemptAt && channel.rssNextAttemptAt > scanNow) {
+          pageIndex++;
+          config.channelScanPageIndex = pageIndex;
+          configDirty = true;
+          continue;
+        }
+
         let info;
         try {
           info = await fetchChannelInfo(channel.yt_id, budget);
@@ -3414,11 +3655,51 @@ async function runCron(env) {
           if (e && e.isBudgetExhausted) {
             break;
           }
-          console.error(`[CRON] Error in ${channel.yt_id}:`, sanitizeError(e, env));
+          const safeMsg = sanitizeError(e, env);
+          console.error(`[CRON] Error in ${channel.yt_id}:`, safeMsg);
+          const isTempRssError = Boolean(
+            e && (
+              e.temporary === true ||
+              e.httpStatus === 429 ||
+              e.httpStatus === 408 ||
+              (typeof e.httpStatus === 'number' && e.httpStatus >= 500)
+            )
+          );
+          if (isTempRssError) {
+            channel.rssRetryCount = (channel.rssRetryCount || 0) + 1;
+            const retryDelay = (e && Number.isFinite(e.retryAfterMs) && e.retryAfterMs > 0)
+              ? Math.min(e.retryAfterMs, CONFIG.RETRY_MAX_DELAY_MS)
+              : computeRetryDelayMs(channel.rssRetryCount);
+            channel.rssNextAttemptAt = Date.now() + retryDelay;
+            channel.rssLastError = safeMsg;
+            channel.rssPermanentError = false;
+          } else {
+            channel.rssPermanentError = true;
+            channel.rssFailedAt = Date.now();
+            channel.rssNextAttemptAt = 0;
+            channel.rssLastError = safeMsg;
+          }
+          // Preserve channel.last_vid / lastPublishedTs / recentProcessedIds; advance scan so other channels are not blocked
+          try {
+            await saveYTChannel(env, channel.yt_id, channel);
+          } catch (chRetrySaveErr) {
+            console.error(`[CRON] Failed saving RSS retry state for ${channel.yt_id}:`, sanitizeError(chRetrySaveErr, env));
+          }
           pageIndex++;
           config.channelScanPageIndex = pageIndex;
           configDirty = true;
           continue;
+        }
+
+        // RSS fetch succeeded: clear any previous retry/error state immediately
+        let rssStateCleared = false;
+        if (channel.rssRetryCount || channel.rssNextAttemptAt || channel.rssLastError || channel.rssPermanentError || channel.rssFailedAt) {
+          channel.rssRetryCount = 0;
+          channel.rssNextAttemptAt = 0;
+          channel.rssLastError = null;
+          channel.rssPermanentError = false;
+          channel.rssFailedAt = null;
+          rssStateCleared = true;
         }
 
         const entries = Array.isArray(info.entries) ? info.entries : [];
@@ -3459,11 +3740,20 @@ async function runCron(env) {
               break;
             }
             channelUpdated = true;
+            rssStateCleared = false;
             enqueuedCount++;
           } catch (e) {
             console.error('[ENQUEUE ERROR]', sanitizeError(e, env));
             enqueueFailed = true;
             break;
+          }
+        }
+
+        if (rssStateCleared) {
+          try {
+            await saveYTChannel(env, channel.yt_id, channel);
+          } catch (clearSaveErr) {
+            console.error(`[CRON] Failed clearing RSS retry state for ${channel.yt_id}:`, sanitizeError(clearSaveErr, env));
           }
         }
 
@@ -3535,6 +3825,17 @@ async function processPendingJobs(env, config, owner, budget) {
       continue;
     }
 
+    // Handle ambiguous job awaiting one-time owner alert and manual decision (NEVER auto-retry!)
+    if (job.status === 'needs_review') {
+      if (!job.ownerNotified && owner && owner.chatId && (!budget || budget.canAfford(1))) {
+        await notifyOwnerJobNeedsReviewOnce(env, owner, job, budget);
+      }
+      if (job.ownerNotified || !owner || !owner.chatId) {
+        await moveJobToFailedQueue(env, job, entry.shard);
+      }
+      continue;
+    }
+
     // Handle failed job awaiting its one-time owner alert
     if (job.status === 'failed') {
       if (!job.ownerNotified && owner && owner.chatId && (!budget || budget.canAfford(1))) {
@@ -3586,6 +3887,71 @@ async function notifyOwnerJobFailedOnce(env, owner, job, budget) {
     }
     console.error('[OWNER_FAIL_NOTIFY_ERROR]', sanitizeError(err, env));
   }
+}
+
+async function notifyOwnerJobNeedsReviewOnce(env, owner, job, budget) {
+  if (job.ownerNotified || !owner || !owner.chatId) return;
+  if (budget && !budget.canAfford(1)) return;
+  try {
+    const modeLabel = job.mode === 'channel' ? 'کانال' : (job.mode === 'friends' ? 'دوستان' : 'مدیران');
+    const recipient = job.ambiguousRecipient?.chatId || 'نامشخص';
+    const msg =
+      `🟠 *ارسال مبهم — نیازمند بررسی (${modeLabel})*\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n\n` +
+      `ویدیو: ${job.videoUrl}\n` +
+      `گیرنده: \`${escapeMarkdown(String(recipient))}\`\n` +
+      `وضعیت: به‌علت Timeout/قطع ارتباط، مشخص نیست پیام ارسال شده است یا خیر.\n` +
+      `ارسال خودکار برای این گیرنده متوقف شد.\n` +
+      `دلیل: ${escapeMarkdown(job.lastError || 'خطای مبهم شبکه')}\n\n` +
+      `برای تصمیم‌گیری (تلاش مجدد با ریسک تکرار یا عبور از گیرنده) به داشبورد → کارهای ناموفق و نیازمند بررسی مراجعه کنید.`;
+    await sendToBale(env.BALE_TOKEN, owner.chatId, msg, null, budget);
+    job.ownerNotified = true;
+    await saveDeliveryJob(env, job.id, job);
+  } catch (err) {
+    if (err && err.isBudgetExhausted) return;
+    if (err && err.recipientPermanent) {
+      job.ownerNotified = true;
+      await saveDeliveryJob(env, job.id, job).catch(() => {});
+    }
+    console.error('[OWNER_REVIEW_NOTIFY_ERROR]', sanitizeError(err, env));
+  }
+}
+
+async function markJobNeedsReview(env, owner, job, err, budget, knownShard = null, recipientInfo = {}) {
+  const safeMsg = sanitizeError(err, env);
+  job.status = 'needs_review';
+  job.nextAttemptAt = 0;
+  job.ownerNotified = false;
+  job.lastError = safeMsg;
+  job.ambiguousRecipient = {
+    mode: job.mode,
+    phase: recipientInfo.phase || job.mode,
+    key: recipientInfo.key || null,
+    chatId: recipientInfo.chatId ? String(recipientInfo.chatId) : null,
+    at: Date.now(),
+    reason: safeMsg
+  };
+  await saveDeliveryJob(env, job.id, job);
+  await notifyOwnerJobNeedsReviewOnce(env, owner, job, budget);
+  if (job.ownerNotified) {
+    await moveJobToFailedQueue(env, job, knownShard);
+  }
+  return 'needs_review';
+}
+
+// Transient KV read error: pause without advancing index and WITHOUT prematurely failing the whole job
+async function pauseJobForKvReadError(env, job, err) {
+  const safeMsg = sanitizeError(err, env);
+  job.kvReadAttempts = (job.kvReadAttempts || 0) + 1;
+  job.lastError = safeMsg;
+  job.status = 'pending';
+  job.nextAttemptAt = Date.now() + computeRetryDelayMs(job.kvReadAttempts);
+  try {
+    await saveDeliveryJob(env, job.id, job);
+  } catch (saveErr) {
+    console.error('[JOB_KV_PAUSE_SAVE_ERROR]', sanitizeError(saveErr, env));
+  }
+  return 'kv_retry';
 }
 
 async function markJobAttemptFailed(env, owner, job, err, budget, knownShard = null, forcePermanent = false) {
@@ -3731,7 +4097,11 @@ async function processDeliveryJob(env, config, owner, rawJob, budget, knownShard
       }
       console.error('[CHANNEL_DELIVERY_ERROR]', sanitizeError(e, env));
       if (e && e.ambiguous) {
-        job.ambiguousRecipient = { chatId: String(recipientId), at: Date.now() };
+        await markJobNeedsReview(env, owner, job, e, budget, knownShard, {
+          phase: 'channel',
+          chatId: String(recipientId)
+        });
+        return;
       }
       // For channel plan, recipient_permanent (e.g. kicked/forbidden/chat not found) is permanent for the job
       const forcePerm = Boolean(e && (e.permanent || e.recipientPermanent));
@@ -3773,13 +4143,55 @@ async function processAdminsDeliveryJob(env, owner, job, budget, knownShard = nu
       let eligible = false;
 
       if (isOwnerRecipient) {
-        const ownerSession = await getAdminSession(env, recipientId);
-        eligible = Boolean(ownerSession);
+        let sessRec;
+        try {
+          sessRec = await readKvRecordStrict(env, KV_KEYS.ADMIN_SESSION(recipientId));
+        } catch (kvErr) {
+          console.error('[DELIVERY_SESSION_KV_READ_ERROR]', sanitizeError(kvErr, env));
+          job.cursor = cursor;
+          await pauseJobForKvReadError(env, job, kvErr);
+          return;
+        }
+        if (sessRec.status === 'corrupt') {
+          console.error('[DELIVERY_CORRUPT_SESSION]', sessRec.error);
+          job.corruptCount = (job.corruptCount || 0) + 1;
+        } else if (sessRec.status === 'ok' && isSessionValid(sessRec.value)) {
+          eligible = true;
+        }
       } else {
-        const admin = await getAdmin(env, recipientId);
-        if (admin && admin.status === 'active') {
-          const adminSession = await getAdminSession(env, recipientId);
-          eligible = Boolean(adminSession);
+        let adminRec;
+        try {
+          adminRec = await readKvRecordStrict(env, KV_KEYS.ADMIN(recipientId));
+        } catch (kvErr) {
+          console.error('[DELIVERY_ADMIN_KV_READ_ERROR]', sanitizeError(kvErr, env));
+          job.cursor = cursor;
+          await pauseJobForKvReadError(env, job, kvErr);
+          return;
+        }
+        if (adminRec.status === 'corrupt') {
+          console.error('[DELIVERY_CORRUPT_ADMIN]', adminRec.error);
+          job.corruptCount = (job.corruptCount || 0) + 1;
+          cursor++;
+          job.cursor = cursor;
+          dirty = true;
+          continue;
+        }
+        if (adminRec.status === 'ok' && adminRec.value.status === 'active') {
+          let sessRec;
+          try {
+            sessRec = await readKvRecordStrict(env, KV_KEYS.ADMIN_SESSION(recipientId));
+          } catch (kvErr) {
+            console.error('[DELIVERY_SESSION_KV_READ_ERROR]', sanitizeError(kvErr, env));
+            job.cursor = cursor;
+            await pauseJobForKvReadError(env, job, kvErr);
+            return;
+          }
+          if (sessRec.status === 'corrupt') {
+            console.error('[DELIVERY_CORRUPT_SESSION]', sessRec.error);
+            job.corruptCount = (job.corruptCount || 0) + 1;
+          } else if (sessRec.status === 'ok' && isSessionValid(sessRec.value)) {
+            eligible = true;
+          }
         }
       }
 
@@ -3797,6 +4209,7 @@ async function processAdminsDeliveryJob(env, owner, job, budget, knownShard = nu
         job.cursor = cursor;
         job.sentCount = (job.sentCount || 0) + 1;
         job.attempts = 0;
+        job.kvReadAttempts = 0;
         job.nextAttemptAt = 0;
         job.lastError = null;
         job.ambiguousRecipient = null;
@@ -3819,10 +4232,14 @@ async function processAdminsDeliveryJob(env, owner, job, budget, knownShard = nu
         } else if (e && e.permanent) {
           await markJobAttemptFailed(env, owner, job, e, budget, knownShard, true);
           return;
+        } else if (e && e.ambiguous) {
+          job.cursor = cursor;
+          await markJobNeedsReview(env, owner, job, e, budget, knownShard, {
+            phase: 'legacy',
+            chatId: recipientId
+          });
+          return;
         } else {
-          if (e && e.ambiguous) {
-            job.ambiguousRecipient = { chatId: recipientId, at: Date.now() };
-          }
           job.cursor = cursor;
           await markJobAttemptFailed(env, owner, job, e, budget, knownShard, false);
           return;
@@ -3838,55 +4255,92 @@ async function processAdminsDeliveryJob(env, owner, job, budget, knownShard = nu
   let dirty = false;
 
   if (job.ownerPhase !== 'done') {
-    const currentOwner = owner || await getOwner(env);
-    if (!currentOwner || !currentOwner.chatId) {
-      job.ownerPhase = 'done';
-      job.skippedCount = (job.skippedCount || 0) + 1;
-      dirty = true;
-    } else {
-      const ownerId = String(currentOwner.chatId);
-      job.ownerChatId = ownerId;
-      const ownerSession = await getAdminSession(env, ownerId);
-      if (!ownerSession) {
+    let currentOwner = owner;
+    if (!currentOwner) {
+      let ownerRec;
+      try {
+        ownerRec = await readKvRecordStrict(env, KV_KEYS.OWNER);
+      } catch (kvErr) {
+        console.error('[DELIVERY_OWNER_KV_READ_ERROR]', sanitizeError(kvErr, env));
+        await pauseJobForKvReadError(env, job, kvErr);
+        return;
+      }
+      if (ownerRec.status === 'corrupt') {
+        console.error('[DELIVERY_CORRUPT_OWNER]', ownerRec.error);
+        job.corruptCount = (job.corruptCount || 0) + 1;
+        job.ownerPhase = 'done';
+        dirty = true;
+      } else if (ownerRec.status === 'ok') {
+        currentOwner = ownerRec.value;
+      }
+    }
+
+    if (job.ownerPhase !== 'done') {
+      if (!currentOwner || !currentOwner.chatId) {
         job.ownerPhase = 'done';
         job.skippedCount = (job.skippedCount || 0) + 1;
         dirty = true;
       } else {
-        if (budget && !budget.canAfford(2)) {
-          if (dirty) await saveDeliveryJob(env, job.id, job);
+        const ownerId = String(currentOwner.chatId);
+        job.ownerChatId = ownerId;
+        let ownerSessRec;
+        try {
+          ownerSessRec = await readKvRecordStrict(env, KV_KEYS.ADMIN_SESSION(ownerId));
+        } catch (kvErr) {
+          console.error('[DELIVERY_OWNER_SESSION_KV_READ_ERROR]', sanitizeError(kvErr, env));
+          await pauseJobForKvReadError(env, job, kvErr);
           return;
         }
-        try {
-          await sendVideoToUser(env, ownerId, job.thumbnailUrl, job.captionText, job.videoUrl, job.videoId, budget);
+        if (ownerSessRec.status === 'corrupt') {
+          console.error('[DELIVERY_CORRUPT_OWNER_SESSION]', ownerSessRec.error);
+          job.corruptCount = (job.corruptCount || 0) + 1;
           job.ownerPhase = 'done';
-          job.sentCount = (job.sentCount || 0) + 1;
-          job.attempts = 0;
-          job.nextAttemptAt = 0;
-          job.lastError = null;
-          job.ambiguousRecipient = null;
-          job.lastProgressAt = Date.now();
-          dirty = false;
-          await saveDeliveryJob(env, job.id, job);
-        } catch (e) {
-          if (e && e.isBudgetExhausted) {
+          dirty = true;
+        } else if (ownerSessRec.status !== 'ok' || !isSessionValid(ownerSessRec.value)) {
+          job.ownerPhase = 'done';
+          job.skippedCount = (job.skippedCount || 0) + 1;
+          dirty = true;
+        } else {
+          if (budget && !budget.canAfford(2)) {
             if (dirty) await saveDeliveryJob(env, job.id, job);
             return;
           }
-          console.error('[DELIVERY OWNER ERROR]', sanitizeError(e, env));
-          if (e && e.recipientPermanent) {
+          try {
+            await sendVideoToUser(env, ownerId, job.thumbnailUrl, job.captionText, job.videoUrl, job.videoId, budget);
             job.ownerPhase = 'done';
-            job.permanentFailedCount = (job.permanentFailedCount || 0) + 1;
+            job.sentCount = (job.sentCount || 0) + 1;
+            job.attempts = 0;
+            job.kvReadAttempts = 0;
+            job.nextAttemptAt = 0;
+            job.lastError = null;
+            job.ambiguousRecipient = null;
+            job.lastProgressAt = Date.now();
             dirty = false;
             await saveDeliveryJob(env, job.id, job);
-          } else if (e && e.permanent) {
-            await markJobAttemptFailed(env, owner, job, e, budget, knownShard, true);
-            return;
-          } else {
-            if (e && e.ambiguous) {
-              job.ambiguousRecipient = { chatId: ownerId, at: Date.now() };
+          } catch (e) {
+            if (e && e.isBudgetExhausted) {
+              if (dirty) await saveDeliveryJob(env, job.id, job);
+              return;
             }
-            await markJobAttemptFailed(env, owner, job, e, budget, knownShard, false);
-            return;
+            console.error('[DELIVERY OWNER ERROR]', sanitizeError(e, env));
+            if (e && e.recipientPermanent) {
+              job.ownerPhase = 'done';
+              job.permanentFailedCount = (job.permanentFailedCount || 0) + 1;
+              dirty = false;
+              await saveDeliveryJob(env, job.id, job);
+            } else if (e && e.permanent) {
+              await markJobAttemptFailed(env, owner, job, e, budget, knownShard, true);
+              return;
+            } else if (e && e.ambiguous) {
+              await markJobNeedsReview(env, owner, job, e, budget, knownShard, {
+                phase: 'owner',
+                chatId: ownerId
+              });
+              return;
+            } else {
+              await markJobAttemptFailed(env, owner, job, e, budget, knownShard, false);
+              return;
+            }
           }
         }
       }
@@ -3901,7 +4355,7 @@ async function processAdminsDeliveryJob(env, owner, job, budget, knownShard = nu
         pageRes = await kvListPage(env, 'admin:', job.kvCursor || null, CONFIG.DELIVERY_BATCH_SIZE);
       } catch (e) {
         console.error('[ADMINS_LIST_ERROR]', sanitizeError(e, env));
-        await markJobAttemptFailed(env, owner, job, e, budget, knownShard, false);
+        await pauseJobForKvReadError(env, job, e);
         return;
       }
 
@@ -3944,15 +4398,33 @@ async function processAdminsDeliveryJob(env, owner, job, budget, knownShard = nu
         continue;
       }
 
-      let admin = null;
+      // 3-way KV read: missing (advance), corrupt (log + corruptCount + advance), KV error (pause without advancing!)
+      let adminRec;
       try {
-        const raw = await env.YOUTUBE_BALE_DB.get(keyName);
-        if (raw) admin = JSON.parse(raw);
-      } catch {
-        admin = null;
+        adminRec = await readKvRecordStrict(env, keyName);
+      } catch (kvErr) {
+        console.error('[DELIVERY_ADMIN_KV_READ_ERROR]', sanitizeError(kvErr, env));
+        await pauseJobForKvReadError(env, job, kvErr);
+        return;
       }
 
-      if (!admin || admin.status !== 'active' || !admin.chatId) {
+      if (adminRec.status === 'missing') {
+        job.pageIndex++;
+        job.skippedCount = (job.skippedCount || 0) + 1;
+        dirty = true;
+        continue;
+      }
+
+      if (adminRec.status === 'corrupt') {
+        console.error('[DELIVERY_CORRUPT_ADMIN]', adminRec.error);
+        job.pageIndex++;
+        job.corruptCount = (job.corruptCount || 0) + 1;
+        dirty = true;
+        continue;
+      }
+
+      const admin = adminRec.value;
+      if (admin.status !== 'active' || !admin.chatId) {
         job.pageIndex++;
         job.skippedCount = (job.skippedCount || 0) + 1;
         dirty = true;
@@ -3967,8 +4439,24 @@ async function processAdminsDeliveryJob(env, owner, job, budget, knownShard = nu
         continue;
       }
 
-      const session = await getAdminSession(env, adminId);
-      if (!session) {
+      let sessRec;
+      try {
+        sessRec = await readKvRecordStrict(env, KV_KEYS.ADMIN_SESSION(adminId));
+      } catch (kvErr) {
+        console.error('[DELIVERY_SESSION_KV_READ_ERROR]', sanitizeError(kvErr, env));
+        await pauseJobForKvReadError(env, job, kvErr);
+        return;
+      }
+
+      if (sessRec.status === 'corrupt') {
+        console.error('[DELIVERY_CORRUPT_SESSION]', sessRec.error);
+        job.pageIndex++;
+        job.corruptCount = (job.corruptCount || 0) + 1;
+        dirty = true;
+        continue;
+      }
+
+      if (sessRec.status === 'missing' || !isSessionValid(sessRec.value)) {
         job.pageIndex++;
         job.skippedCount = (job.skippedCount || 0) + 1;
         dirty = true;
@@ -3980,6 +4468,7 @@ async function processAdminsDeliveryJob(env, owner, job, budget, knownShard = nu
         job.pageIndex++;
         job.sentCount = (job.sentCount || 0) + 1;
         job.attempts = 0;
+        job.kvReadAttempts = 0;
         job.nextAttemptAt = 0;
         job.lastError = null;
         job.ambiguousRecipient = null;
@@ -4000,10 +4489,14 @@ async function processAdminsDeliveryJob(env, owner, job, budget, knownShard = nu
         } else if (e && e.permanent) {
           await markJobAttemptFailed(env, owner, job, e, budget, knownShard, true);
           return;
+        } else if (e && e.ambiguous) {
+          await markJobNeedsReview(env, owner, job, e, budget, knownShard, {
+            phase: 'page',
+            key: keyName,
+            chatId: adminId
+          });
+          return;
         } else {
-          if (e && e.ambiguous) {
-            job.ambiguousRecipient = { key: keyName, chatId: adminId, at: Date.now() };
-          }
           await markJobAttemptFailed(env, owner, job, e, budget, knownShard, false);
           return;
         }
@@ -4035,7 +4528,7 @@ async function processFriendsDeliveryJob(env, owner, job, budget, knownShard = n
         pageRes = await kvListPage(env, 'friend:', job.kvCursor || null, CONFIG.DELIVERY_BATCH_SIZE);
       } catch (e) {
         console.error('[FRIENDS_LIST_ERROR]', sanitizeError(e, env));
-        await markJobAttemptFailed(env, owner, job, e, budget, knownShard, false);
+        await pauseJobForKvReadError(env, job, e);
         return;
       }
 
@@ -4070,15 +4563,33 @@ async function processFriendsDeliveryJob(env, owner, job, budget, knownShard = n
       }
 
       const keyName = job.pageKeys[job.pageIndex];
-      let friend = null;
+      // 3-way KV read: missing (advance), corrupt (log + corruptCount + advance), KV error (pause without advancing!)
+      let friendRec;
       try {
-        const raw = await env.YOUTUBE_BALE_DB.get(keyName);
-        if (raw) friend = JSON.parse(raw);
-      } catch {
-        friend = null;
+        friendRec = await readKvRecordStrict(env, keyName);
+      } catch (kvErr) {
+        console.error('[DELIVERY_FRIEND_KV_READ_ERROR]', sanitizeError(kvErr, env));
+        await pauseJobForKvReadError(env, job, kvErr);
+        return;
       }
 
-      if (!friend || !friend.active || !friend.chatId) {
+      if (friendRec.status === 'missing') {
+        job.pageIndex++;
+        job.skippedCount = (job.skippedCount || 0) + 1;
+        dirty = true;
+        continue;
+      }
+
+      if (friendRec.status === 'corrupt') {
+        console.error('[DELIVERY_CORRUPT_FRIEND]', friendRec.error);
+        job.pageIndex++;
+        job.corruptCount = (job.corruptCount || 0) + 1;
+        dirty = true;
+        continue;
+      }
+
+      const friend = friendRec.value;
+      if (!friend.active || !friend.chatId) {
         job.pageIndex++;
         job.skippedCount = (job.skippedCount || 0) + 1;
         dirty = true;
@@ -4091,6 +4602,7 @@ async function processFriendsDeliveryJob(env, owner, job, budget, knownShard = n
         job.pageIndex++;
         job.sentCount = (job.sentCount || 0) + 1;
         job.attempts = 0;
+        job.kvReadAttempts = 0;
         job.nextAttemptAt = 0;
         job.lastError = null;
         job.ambiguousRecipient = null;
@@ -4117,11 +4629,15 @@ async function processFriendsDeliveryJob(env, owner, job, budget, knownShard = n
         } else if (e && e.permanent) {
           await markJobAttemptFailed(env, owner, job, e, budget, knownShard, true);
           return;
+        } else if (e && e.ambiguous) {
+          await markJobNeedsReview(env, owner, job, e, budget, knownShard, {
+            phase: 'page',
+            key: keyName,
+            chatId: friendId
+          });
+          return;
         } else {
           // Temporary failure: do NOT advance pageIndex; stop so next run resumes at this exact user
-          if (e && e.ambiguous) {
-            job.ambiguousRecipient = { key: keyName, chatId: friendId, at: Date.now() };
-          }
           await markJobAttemptFailed(env, owner, job, e, budget, knownShard, false);
           return;
         }
@@ -4145,8 +4661,9 @@ async function processFriendsDeliveryJob(env, owner, job, budget, knownShard = n
 function shouldFallbackToText(photoErr) {
   if (!photoErr) return false;
   if (photoErr.isBudgetExhausted) return false;
+  if (photoErr.ambiguous) return false;
   if (photoErr.recipientPermanent) return false;
-  if (photoErr.errorType === 'auth_permanent' || photoErr.errorType === 'rate_limit' || photoErr.errorType === 'temporary') {
+  if (photoErr.errorType === 'auth_permanent' || photoErr.errorType === 'rate_limit' || photoErr.errorType === 'temporary' || photoErr.errorType === 'ambiguous') {
     return false;
   }
   return true;
@@ -4423,8 +4940,49 @@ async function handleCallbackQuery(env, callbackQuery) {
       await showFailedJobsMenu(env, chatId, Number.isInteger(page) && page >= 0 ? page : 0, messageId);
       await safeAnswerCallback(env.BALE_TOKEN, callbackId);
       
-    } else if (data.startsWith('jobs:retry:')) {
-      const jobId = data.substring(11);
+    } else if (data.startsWith('jobs:confirm_retry:')) {
+      if (auth.role !== 'owner') {
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ فقط Owner می‌تواند درباره ارسال مبهم تصمیم بگیرد');
+        return;
+      }
+      const jobId = data.substring(19);
+      const job = await getDeliveryJob(env, jobId);
+      if (!job) {
+        await removeFromShardQueue(env, QUEUE_NAMES.FAILED, jobId);
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ کار یافت نشد');
+      } else {
+        const recipient = job.ambiguousRecipient?.chatId || 'نامشخص';
+        const warnText =
+          '⚠️ *هشدار ارسال تکراری*\n' +
+          '━━━━━━━━━━━━━━━━━━━━\n\n' +
+          `برای ویدیو \`${escapeMarkdown(job.videoId || job.id)}\` و گیرنده \`${escapeMarkdown(String(recipient))}\`، درخواست قبلی با Timeout/خطای شبکه مواجه شده است.\n\n` +
+          'ممکن است پیام قبلاً توسط بله ارسال شده باشد. تلاش مجدد می‌تواند باعث **دریافت تکراری پیام** توسط همین گیرنده شود (سایر گیرندگان قبلاً موفق دوباره پیام نمی‌گیرند).\n\n' +
+          'آیا مطمئن هستید می‌خواهید دوباره ارسال شود؟';
+        const warnKeyboard = {
+          inline_keyboard: [
+            [
+              { text: '✅ بله، با ریسک تکرار امتحان کن', callback_data: `jobs:retry_confirmed:${jobId}` }
+            ],
+            [
+              { text: '⏭ عبور از این گیرنده', callback_data: `jobs:skip:${jobId}` },
+              { text: '❌ انصراف', callback_data: 'menu:failed_jobs' }
+            ]
+          ]
+        };
+        if (messageId) {
+          await editMessage(env.BALE_TOKEN, chatId, messageId, warnText, warnKeyboard);
+        } else {
+          await sendToBale(env.BALE_TOKEN, chatId, warnText, warnKeyboard);
+        }
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId);
+      }
+      
+    } else if (data.startsWith('jobs:retry_confirmed:')) {
+      if (auth.role !== 'owner') {
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ فقط Owner');
+        return;
+      }
+      const jobId = data.substring(21);
       const job = await getDeliveryJob(env, jobId);
       if (!job) {
         await removeFromShardQueue(env, QUEUE_NAMES.FAILED, jobId);
@@ -4432,6 +4990,85 @@ async function handleCallbackQuery(env, callbackQuery) {
       } else {
         job.status = 'pending';
         job.attempts = 0;
+        job.kvReadAttempts = 0;
+        job.nextAttemptAt = 0;
+        job.ownerNotified = false;
+        job.lastError = null;
+        job.ambiguousRecipient = null;
+        await saveDeliveryJob(env, jobId, job);
+        await removeFromShardQueue(env, QUEUE_NAMES.FAILED, jobId);
+        await addDeliveryJobToList(env, jobId);
+        await showFailedJobsMenu(env, chatId, 0, messageId);
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '🔁 با تأیید Owner در صف تلاش مجدد قرار گرفت');
+      }
+      
+    } else if (data.startsWith('jobs:skip:')) {
+      if (auth.role !== 'owner') {
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ فقط Owner');
+        return;
+      }
+      const jobId = data.substring(10);
+      const job = await getDeliveryJob(env, jobId);
+      if (!job) {
+        await removeFromShardQueue(env, QUEUE_NAMES.FAILED, jobId);
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ کار یافت نشد');
+      } else {
+        const ambPhase = job.ambiguousRecipient?.phase || job.mode;
+        let completedNow = false;
+        job.skippedCount = (job.skippedCount || 0) + 1;
+        job.ambiguousRecipient = null;
+        job.lastError = null;
+        job.attempts = 0;
+        job.kvReadAttempts = 0;
+        job.nextAttemptAt = 0;
+        job.ownerNotified = false;
+
+        if (job.mode === 'channel') {
+          completedNow = true;
+        } else if (job.mode === 'admins' && ambPhase === 'owner') {
+          job.ownerPhase = 'done';
+        } else if (job.mode === 'admins' && job.legacyRecipientsMode && Array.isArray(job.recipients)) {
+          job.cursor = (job.cursor || 0) + 1;
+          if (job.cursor >= job.recipients.length) completedNow = true;
+        } else if (Array.isArray(job.pageKeys)) {
+          job.pageIndex = (job.pageIndex || 0) + 1;
+          if (job.pageIndex >= job.pageKeys.length) {
+            if (job.pageListComplete) {
+              completedNow = true;
+            } else {
+              job.pageKeys = null;
+              job.pageIndex = 0;
+              job.pageCursor = null;
+            }
+          }
+        }
+
+        await removeFromShardQueue(env, QUEUE_NAMES.FAILED, jobId);
+        if (completedNow) {
+          await deleteDeliveryJob(env, jobId);
+          await showFailedJobsMenu(env, chatId, 0, messageId);
+          await safeAnswerCallback(env.BALE_TOKEN, callbackId, '✅ از گیرنده عبور شد و کار پایان یافت');
+        } else {
+          job.status = 'pending';
+          await saveDeliveryJob(env, jobId, job);
+          await addDeliveryJobToList(env, jobId);
+          await showFailedJobsMenu(env, chatId, 0, messageId);
+          await safeAnswerCallback(env.BALE_TOKEN, callbackId, '⏭ از گیرنده عبور شد و صف ادامه می‌یابد');
+        }
+      }
+      
+    } else if (data.startsWith('jobs:retry:')) {
+      const jobId = data.substring(11);
+      const job = await getDeliveryJob(env, jobId);
+      if (!job) {
+        await removeFromShardQueue(env, QUEUE_NAMES.FAILED, jobId);
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ کار یافت نشد');
+      } else if (job.status === 'needs_review') {
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '⚠️ برای ارسال مبهم از دکمه تأیید استفاده کنید');
+      } else {
+        job.status = 'pending';
+        job.attempts = 0;
+        job.kvReadAttempts = 0;
         job.nextAttemptAt = 0;
         job.ownerNotified = false;
         job.lastError = null;
@@ -4475,6 +5112,11 @@ async function handleCallbackQuery(env, callbackQuery) {
     } else if (data === 'backup:create') {
       await handleBackup(env, chatId);
       await safeAnswerCallback(env.BALE_TOKEN, callbackId, '📦 بکاپ پردازش شد');
+      
+    } else if (data.startsWith('restore:failed:')) {
+      const page = parseInt(data.substring(15), 10);
+      await showFailedRestoresMenu(env, chatId, Number.isInteger(page) && page >= 0 ? page : 0, messageId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
       
     } else if (data.startsWith('restore:status:')) {
       const jobId = data.substring(15);
@@ -4611,7 +5253,25 @@ async function fetchChannelInfo(channelId, budget = null) {
   const rssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`;
   const res = await fetchWithBudget(rssUrl, { redirect: 'follow' }, CONFIG.FETCH_TIMEOUT, budget);
   
-  if (!res.ok) throw new Error(`RSS HTTP ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(`RSS HTTP ${res.status}`);
+    err.httpStatus = res.status;
+    if (res.status === 429 || res.status === 408 || res.status >= 500) {
+      err.temporary = true;
+      err.permanent = false;
+      const retryAfterRaw = res.headers && typeof res.headers.get === 'function'
+        ? res.headers.get('retry-after')
+        : null;
+      const retryAfterSec = retryAfterRaw ? parseInt(retryAfterRaw, 10) : NaN;
+      if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+        err.retryAfterMs = retryAfterSec * 1000;
+      }
+    } else {
+      err.temporary = false;
+      err.permanent = true;
+    }
+    throw err;
+  }
   
   const xml = await res.text();
   const feedHeader = xml.split(/<entry\b/i)[0] || xml;
@@ -4757,6 +5417,14 @@ function classifyBaleError(httpStatus, data = {}, fallbackMsg = 'Request failed'
     err.errorType = 'payload_permanent';
     err.permanent = true;
     err.recipientPermanent = false;
+    return err;
+  }
+
+  if (httpStatus === 504 && data?.ok !== false) {
+    err.errorType = 'ambiguous';
+    err.permanent = false;
+    err.temporary = true;
+    err.ambiguous = true;
     return err;
   }
 
