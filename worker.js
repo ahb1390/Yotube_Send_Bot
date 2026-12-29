@@ -1,7 +1,9 @@
 // ═══════════════════════════════════════════════════════════════
-// Yotube_Send_Bot - Multi-Plan Edition (v4)
+// Yotube_Send_Bot - Multi-Plan Edition
 // Plans: Channel, Friends, Admins
 // ═══════════════════════════════════════════════════════════════
+
+const BOT_VERSION = '4.0.0';
 
 const CONFIG = {
   BATCH_SIZE: 15,
@@ -2613,6 +2615,7 @@ async function handleStatus(env, chatId, messageId = null) {
   const text =
     '📊 *وضعیت سلامت ربات*\n' +
     '━━━━━━━━━━━━━━━━━━━━\n\n' +
+    `🤖 نسخه ربات: \`${BOT_VERSION}\`\n` +
     `💾 وضعیت KV: ${kvStatus}\n` +
     `🔗 وضعیت Webhook: ${webhookStatus}\n` +
     `🌐 آدرس Webhook:\n\`${escapeMarkdown(webhookUrl)}\`\n\n` +
@@ -3025,6 +3028,11 @@ async function markRestoreJobError(env, job, err, isPermanent = false) {
 }
 
 async function processRestoreJob(env, job, maxOps = CONFIG.RESTORE_BATCH_SIZE) {
+  // Never re-run or mutate an already completed or permanently failed job
+  if (!job || job.status === 'completed' || job.status === 'failed') {
+    return job;
+  }
+
   let processedNow = 0;
   job.status = 'pending';
 
@@ -3436,19 +3444,24 @@ async function handleBackup(env, chatId) {
     formData.append('caption', '📦 بکاپ ربات یوتیوب - نسخه ۴\nبرای بازیابی: فایل را ارسال کنید و /restore را بزنید.');
     formData.append('document', blob, fileName);
     
-    const res = await fetchWithBudget(`https://tapi.bale.ai/bot${env.BALE_TOKEN}/sendDocument`, {
-      method: 'POST',
-      body: formData
-    }, CONFIG.FETCH_TIMEOUT, null);
-    
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.ok) throw new Error(data.description || 'Failed to send document');
+    const res = await sendDocumentToBale(env.BALE_TOKEN, formData);
     
     await sendToBale(env.BALE_TOKEN, chatId, '✅ بکاپ با موفقیت ارسال شد.');
     
   } catch (e) {
     const safeMsg = sanitizeError(e, env);
     console.error('[BACKUP ERROR]', safeMsg);
+    if (e && e.ambiguous) {
+      await sendToBale(
+        env.BALE_TOKEN,
+        chatId,
+        `⚠️ *ارسال فایل بکاپ در وضعیت مبهم (needs_review)*\n` +
+        `به‌علت Timeout، قطع ارتباط یا پاسخ نامطمئن سرور مشخص نیست فایل ارسال شده است یا خیر.\n` +
+        `ارسال خودکار دوباره انجام نشد؛ لطفاً ابتدا چت را بررسی کنید و در صورت نبود فایل دوباره /backup را بزنید.\n` +
+        `دلیل: ${escapeMarkdown(safeMsg)}`
+      );
+      return;
+    }
     await sendToBale(env.BALE_TOKEN, chatId, `❌ خطا در بکاپ: ${escapeMarkdown(safeMsg)}`);
   }
 }
@@ -3467,10 +3480,11 @@ async function handleRestore(env, chatId, fileId) {
       CONFIG.FETCH_TIMEOUT,
       null
     );
-    if (!fileRes.ok) throw new Error('دریافت اطلاعات فایل ناموفق بود.');
-    
-    const fileData = await fileRes.json().catch(() => ({}));
-    const filePath = fileData.ok !== false ? fileData.result?.file_path : null;
+    const fileData = await parseBaleResponse(fileRes, {
+      isSideEffect: false,
+      fallbackMsg: 'دریافت اطلاعات فایل ناموفق بود.'
+    });
+    const filePath = fileData.result?.file_path;
     if (!filePath || typeof filePath !== 'string') throw new Error('مسیر فایل در پاسخ API یافت نشد.');
     
     const downloadRes = await fetchWithBudget(
@@ -3758,14 +3772,23 @@ async function runCron(env) {
             )
           );
           if (isTempRssError) {
-            channel.rssRetryCount = (channel.rssRetryCount || 0) + 1;
             channel.rssLastError = safeMsg;
-            channel.rssErrorType = isParseTemp ? 'parse' : 'network';
-            if (isParseTemp && channel.rssRetryCount >= CONFIG.MAX_RSS_PARSE_RETRIES) {
-              channel.rssPermanentError = true;
-              channel.rssFailedAt = Date.now();
-              channel.rssNextAttemptAt = 0;
+            if (isParseTemp) {
+              // Independent counter for malformed/incomplete XML (never affected by network errors)
+              channel.rssParseRetryCount = (channel.rssParseRetryCount || 0) + 1;
+              channel.rssErrorType = 'parse';
+              if (channel.rssParseRetryCount >= CONFIG.MAX_RSS_PARSE_RETRIES) {
+                channel.rssPermanentError = true;
+                channel.rssFailedAt = Date.now();
+                channel.rssNextAttemptAt = 0;
+              } else {
+                channel.rssNextAttemptAt = Date.now() + computeRetryDelayMs(channel.rssParseRetryCount);
+                channel.rssPermanentError = false;
+              }
             } else {
+              // Independent counter for network/timeout/HTTP temporary errors (never disables channel permanently)
+              channel.rssRetryCount = (channel.rssRetryCount || 0) + 1;
+              channel.rssErrorType = 'network';
               const retryDelay = (e && Number.isFinite(e.retryAfterMs) && e.retryAfterMs > 0)
                 ? Math.min(e.retryAfterMs, CONFIG.RETRY_MAX_DELAY_MS)
                 : computeRetryDelayMs(channel.rssRetryCount);
@@ -3793,8 +3816,9 @@ async function runCron(env) {
 
         // RSS fetch succeeded: clear any previous retry/error state immediately
         let rssStateCleared = false;
-        if (channel.rssRetryCount || channel.rssNextAttemptAt || channel.rssLastError || channel.rssErrorType || channel.rssPermanentError || channel.rssFailedAt) {
+        if (channel.rssRetryCount || channel.rssParseRetryCount || channel.rssNextAttemptAt || channel.rssLastError || channel.rssErrorType || channel.rssPermanentError || channel.rssFailedAt) {
           channel.rssRetryCount = 0;
+          channel.rssParseRetryCount = 0;
           channel.rssNextAttemptAt = 0;
           channel.rssLastError = null;
           channel.rssErrorType = null;
@@ -5735,6 +5759,16 @@ async function sendPhotoToBale(token, chatId, photoUrl, caption, keyboard = null
   
   await parseBaleResponse(res, { isSideEffect: true, fallbackMsg: 'Photo Send Failed' });
   return true;
+}
+
+async function sendDocumentToBale(token, formData, budget = null) {
+  const url = `https://tapi.bale.ai/bot${token}/sendDocument`;
+  const res = await fetchWithBudget(url, {
+    method: 'POST',
+    body: formData
+  }, CONFIG.FETCH_TIMEOUT, budget);
+
+  return await parseBaleResponse(res, { isSideEffect: true, fallbackMsg: 'Failed to send document' });
 }
 
 async function editMessage(token, chatId, messageId, text, keyboard = null, budget = null) {
