@@ -262,7 +262,7 @@ export async function runInstallation(input, emit) {
   let workerUrl = null;
 
   try {
-    emit('در حال بررسی دسترسی OAuth و ربات بله…');
+    emit({ step: 'authenticate', percent: 5, message: 'در حال بررسی دسترسی OAuth و ربات بله…' });
     const inspected = await inspectCredentials(input);
     if (inspected.webhookConfigured) {
       throw new InstallerError(
@@ -272,14 +272,14 @@ export async function runInstallation(input, emit) {
       );
     }
 
-    emit('در حال آماده‌سازی زیردامنه workers.dev…');
+    emit({ step: 'subdomain', percent: 14, message: 'در حال آماده‌سازی زیردامنه workers.dev…' });
     const workersSubdomain = inspected.workersSubdomain ||
       await ensureWorkersSubdomain(input.cloudflareAccessToken, input.accountId);
 
-    emit('در حال دریافت و کنترل یکپارچگی نسخه ربات…');
+    emit({ step: 'source', percent: 26, message: 'در حال دریافت و کنترل یکپارچگی نسخه ربات…' });
     const workerSource = await downloadPinnedWorkerSource();
 
-    emit('در حال ساخت فضای ذخیره‌سازی KV…');
+    emit({ step: 'kv', percent: 39, message: 'در حال ساخت فضای ذخیره‌سازی KV…' });
     const namespace = await cloudflareRequest(input.cloudflareAccessToken, accountPath + '/storage/kv/namespaces', {
       method: 'POST',
       jsonBody: { title: namespaceTitle }
@@ -287,7 +287,7 @@ export async function runInstallation(input, emit) {
     namespaceId = namespace && namespace.id;
     if (!namespaceId) throw new InstallerError('Cloudflare فضای KV را ساخت اما شناسه آن را برنگرداند.', 502, 'KV_CREATE_NO_ID');
 
-    emit('در حال انتشار Worker و ثبت Bindingها و Secretها…');
+    emit({ step: 'upload', percent: 58, message: 'در حال انتشار Worker و ثبت Bindingها و Secretها…' });
     const form = new FormData();
     const metadata = {
       main_module: 'worker.mjs',
@@ -306,20 +306,20 @@ export async function runInstallation(input, emit) {
       body: form
     });
 
-    emit('در حال فعال‌کردن نشانی عمومی Worker…');
+    emit({ step: 'public', percent: 70, message: 'در حال فعال‌کردن نشانی عمومی Worker…' });
     await cloudflareRequest(input.cloudflareAccessToken, accountPath + '/workers/scripts/' + scriptName + '/subdomain', {
       method: 'POST',
       jsonBody: { enabled: true, previews_enabled: false }
     });
 
-    emit('در حال تنظیم Cron پنج‌دقیقه‌ای…');
+    emit({ step: 'cron', percent: 78, message: 'در حال تنظیم Cron پنج‌دقیقه‌ای…' });
     await cloudflareRequest(input.cloudflareAccessToken, accountPath + '/workers/scripts/' + scriptName + '/schedules', {
       method: 'PUT',
       jsonBody: [{ cron: CRON }]
     });
 
     workerUrl = 'https://' + scriptName + '.' + workersSubdomain + '.workers.dev';
-    emit('در حال آزمایش Worker منتشرشده…');
+    emit({ step: 'health', percent: 86, message: 'در حال آزمایش Worker منتشرشده…' });
     if (!await waitForWorker(workerUrl + '/')) {
       throw new InstallerError(
         'Worker منتشر شد اما آزمایش پاسخ آن موفق نبود. ممکن است انتشار هنوز در حال تکمیل باشد؛ آدرس را در داشبورد بررسی کنید.',
@@ -329,11 +329,11 @@ export async function runInstallation(input, emit) {
       );
     }
 
-    emit('در حال ثبت Webhook بله…');
+    emit({ step: 'webhook', percent: 93, message: 'در حال ثبت Webhook بله…' });
     webhookAttempted = true;
     await baleRequest(input.baleToken, 'setWebhook', { url: workerUrl + '/webhook' });
 
-    emit('در حال تأیید Webhook ثبت‌شده…');
+    emit({ step: 'verify', percent: 98, message: 'در حال تأیید Webhook ثبت‌شده…' });
     const finalWebhook = await baleRequest(input.baleToken, 'getWebhookInfo');
     if (finalWebhook.url !== workerUrl + '/webhook') {
       throw new InstallerError(
@@ -344,6 +344,7 @@ export async function runInstallation(input, emit) {
       );
     }
 
+    emit({ step: 'complete', percent: 100, message: 'نصب و بررسی نهایی با موفقیت انجام شد.' });
     return {
       workerUrl,
       webhookUrl: workerUrl + '/webhook',

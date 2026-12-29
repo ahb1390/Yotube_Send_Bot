@@ -2,7 +2,6 @@ import {
   assertSameOrigin,
   jsonResponse,
   readInstallerInput,
-  runInstallation,
   InstallerError
 } from '../_lib.js';
 import { OAuthError } from '../_oauth.js';
@@ -16,10 +15,18 @@ export async function onRequestPost({ request, env }) {
   let session;
   try {
     assertSameOrigin(request);
+    if (!env.INSTALL_JOBS) {
+      return jsonResponse({
+        ok: false,
+        error: 'سرویس پردازش پایدار نصب هنوز متصل نشده است. Worker پردازشگر و Binding آن را طبق راهنمای نصب‌کننده تنظیم کنید.'
+      }, 503);
+    }
+
     session = await readCloudflareSession(request, env);
     if (!session) {
       return jsonResponse({ ok: false, error: 'نشست Cloudflare منقضی شده است؛ دوباره وارد شوید.' }, 401);
     }
+
     input = await readInstallerInput(request);
     const accounts = await listAuthorizedAccounts(session.accessToken);
     if (!accounts.some((account) => account.id === input.accountId)) {
@@ -33,40 +40,34 @@ export async function onRequestPost({ request, env }) {
     }, known ? error.status : 500);
   }
 
-  const encoder = new TextEncoder();
-  const stream = new ReadableStream({
-    async start(controller) {
-      const send = (event) => {
-        try { controller.enqueue(encoder.encode(JSON.stringify(event) + '\n')); }
-        catch { /* The browser may have closed the page. */ }
-      };
+  const jobId = crypto.randomUUID().replace(/-/g, '');
+  const stub = env.INSTALL_JOBS.get(env.INSTALL_JOBS.idFromName(jobId));
+  let response;
+  try {
+    response = await stub.fetch('https://install-job/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: input.accountId,
+        baleToken: input.baleToken,
+        adminPass: input.adminPass,
+        cloudflareAccessToken: session.accessToken
+      })
+    });
+  } catch {
+    return jsonResponse({ ok: false, error: 'اتصال به سرویس پردازش نصب برقرار نشد. تنظیمات Durable Object را بررسی کنید.' }, 502);
+  }
 
-      try {
-        const result = await runInstallation({
-          ...input,
-          cloudflareAccessToken: session.accessToken
-        }, (message) => send({ type: 'progress', message }));
-        send({ type: 'done', result });
-      } catch (error) {
-        const known = error instanceof InstallerError;
-        send({
-          type: 'error',
-          message: known ? error.message : 'نصب با خطای غیرمنتظره متوقف شد.',
-          details: known ? error.publicData : null
-        });
-      } finally {
-        try { controller.close(); } catch { /* Ignore a closed stream. */ }
-      }
-    }
-  });
+  let payload;
+  try { payload = await response.json(); }
+  catch { return jsonResponse({ ok: false, error: 'پاسخ سرویس پردازش قابل خواندن نبود.' }, 502); }
 
-  return new Response(stream, {
-    status: 200,
-    headers: {
-      'Content-Type': 'application/x-ndjson; charset=utf-8',
-      'Cache-Control': 'no-store, private',
-      'X-Content-Type-Options': 'nosniff',
-      'X-Accel-Buffering': 'no'
-    }
-  });
+  if (!response.ok || !payload.ok) {
+    return jsonResponse({
+      ok: false,
+      error: payload.error || 'ساخت کار نصب ناموفق بود.'
+    }, response.status >= 400 && response.status < 500 ? response.status : 502);
+  }
+
+  return jsonResponse({ ok: true, jobId, status: payload.status || 'queued' }, 202);
 }

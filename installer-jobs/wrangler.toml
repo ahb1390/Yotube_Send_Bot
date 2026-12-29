@@ -1,0 +1,11 @@
+name = "ytsb-installer-jobs"
+main = "worker.js"
+compatibility_date = "2026-12-29"
+
+[[durable_objects.bindings]]
+name = "INSTALL_JOBS"
+class_name = "InstallJob"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["InstallJob"]
