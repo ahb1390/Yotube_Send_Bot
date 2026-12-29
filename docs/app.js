@@ -94,6 +94,20 @@
     $('progress-detail').textContent = 'اعتبارسنجی توکن، ساخت KV و Worker، تنظیم Cron و ثبت Webhook.';
   }
 
+  function diagnosticSummary(data) {
+    const entries = [];
+    const items = data.diagnostic ? [data.diagnostic] : (Array.isArray(data.diagnostics) ? data.diagnostics : []);
+    for (const item of items) {
+      if (!item) continue;
+      if (item.stage) entries.push('مرحله: ' + item.stage);
+      if (item.endpoint) entries.push('درخواست: ' + item.endpoint);
+      if (item.httpStatus) entries.push('HTTP: ' + item.httpStatus);
+      if (item.cloudflareCode) entries.push('کد Cloudflare: ' + item.cloudflareCode);
+      if (item.cloudflareMessage) entries.push('پیام Cloudflare: ' + item.cloudflareMessage);
+    }
+    return entries.join(' · ');
+  }
+
   function showFailure(data) {
     progressCard.classList.add('hidden');
     resultCard.classList.remove('hidden');
@@ -106,7 +120,11 @@
       $('worker-url').href = data.workerUrl;
       $('worker-url').textContent = data.workerUrl;
     }
-    $('result-meta').textContent = data.errorCode ? 'کد خطا: ' + data.errorCode : '';
+    const meta = [];
+    if (data.errorCode) meta.push('کد خطا: ' + data.errorCode);
+    const diagnostic = diagnosticSummary(data);
+    if (diagnostic) meta.push(diagnostic);
+    $('result-meta').textContent = meta.join(' · ');
     $('owner-hint').classList.add('hidden');
   }
 
@@ -188,7 +206,12 @@
       if (response.status === 409 && data.errorCode === 'ACCOUNT_ID_REQUIRED') {
         keepTokenForAccountChoice = true;
         progressCard.classList.add('hidden');
-        showMessage('حساب به‌صورت خودکار تشخیص داده نشد. Account ID را در کادر اختیاری وارد کن و دوباره نصب را بزن.', 'warning');
+        const diagnostic = diagnosticSummary(data);
+        showMessage(
+          (data.error || 'حساب به‌صورت خودکار تشخیص داده نشد. Account ID را وارد کن.') +
+          (diagnostic ? '\\nجزئیات: ' + diagnostic : ''),
+          'warning'
+        );
         accountId.focus();
         return;
       }
