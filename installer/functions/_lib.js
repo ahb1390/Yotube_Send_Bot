@@ -76,13 +76,11 @@ export function validateInstallerInput(raw, requireAdminPass = true) {
 }
 
 function cloudflareErrorMessage(status, errors) {
-  if (status === 401) return 'Cloudflare توکن را نپذیرفت؛ فعال‌بودن و درست‌بودن API Token را بررسی کنید.';
-  if (status === 403) return 'توکن Cloudflare مجوز کافی ندارد. این دو دسترسی را روی Account فعال کنید: Workers Scripts Write و Workers KV Storage Write.';
+  if (status === 401) return 'نشست Cloudflare منقضی یا لغو شده است؛ دوباره وارد شوید.';
+  if (status === 403) return 'مجوز OAuth کافی نیست. Scopeهای account.read و workers-platform.write را در تنظیمات OAuth Client بررسی کنید.';
   if (status === 404) return 'منبع موردنظر در Cloudflare پیدا نشد؛ Account ID و تنظیمات حساب را بررسی کنید.';
   if (status === 429) return 'Cloudflare موقتاً تعداد درخواست‌ها را محدود کرده است؛ کمی بعد دوباره تلاش کنید.';
   if (status >= 500) return 'سرویس Cloudflare موقتاً پاسخ‌گو نیست؛ بعداً دوباره تلاش کنید.';
-  const codes = Array.isArray(errors) ? errors.map((item) => item && item.code).filter(Boolean) : [];
-  if (codes.includes(10000)) return 'Cloudflare توکن را نپذیرفت؛ توکن یا تاریخ انقضای آن را بررسی کنید.';
   return 'Cloudflare درخواست را نپذیرفت. Account ID، دسترسی‌ها و وضعیت حساب را بررسی کنید.';
 }
 

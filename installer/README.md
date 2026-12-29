@@ -42,7 +42,7 @@ npx wrangler pages deploy public --project-name=youtube-send-bot-installer
 | فیلد | مقدار |
 |---|---|
 | Client name | Yotube Send Bot Installer |
-| Logo | نشانی یک تصویر عمومی از لوگوی نصب‌کننده، مثل `https://YOUR-DOMAIN/logo.svg` |
+| Logo | نشانی لوگوی عمومی نصب‌کننده: `https://YOUR-DOMAIN/logo.svg` (فایل `public/logo.svg` در این پروژه) |
 | Client URL | نشانی HTTPS دامنه نصب‌کننده |
 | Response type | Code |
 | Grant type | Authorization Code |

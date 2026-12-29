@@ -200,6 +200,9 @@ async function exchangeCode(code, verifier, config) {
 export async function completeOAuthLogin(request, env) {
   const config = oauthConfig(env);
   const url = new URL(request.url);
+  if (url.origin + url.pathname !== config.redirectUri) {
+    throw new OAuthError('نشانی بازگشت OAuth با تنظیمات ثبت‌شده برابر نیست.', 400, 'OAUTH_CALLBACK_MISMATCH');
+  }
   const state = url.searchParams.get('state') || '';
   const code = url.searchParams.get('code') || '';
   const issuer = url.searchParams.get('iss');
