@@ -249,11 +249,20 @@ async function resolveAccount(token, requestedId) {
     accounts = Array.from(unique.values());
   } catch (error) {
     membershipError = error;
+    const diagnostic = publicCloudflareDiagnostic(error);
+    if (diagnostic && (diagnostic.httpStatus === 401 || diagnostic.httpStatus === 403)) {
+      throw new InstallError(
+        "Cloudflare نتوانست عضویت‌های کاربر را بخواند. توکن باید از بخش My Profile → API Tokens ساخته شده باشد و هر دو مجوز User → Memberships → Read و User → User Details → Read را داشته باشد. اگر نمی‌خواهی این دسترسی‌های User را اضافه کنی، Account ID را دستی وارد کن.",
+        409,
+        "ACCOUNT_ID_REQUIRED",
+        { diagnostics: [diagnostic] }
+      );
+    }
   }
 
-  // Fallback for tokens/accounts where the account-list endpoint is available
-  // even when user membership enumeration is not.
-  if (!accounts.length) {
+  // Fallback only when membership listing succeeded but returned no accounts.
+  // An authentication failure must not be masked by a second unrelated endpoint.
+  if (!accounts.length && !membershipError) {
     try {
       const listed = await cloudflare(
         token,
