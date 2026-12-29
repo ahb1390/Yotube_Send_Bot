@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ═══════════════════════════════════════════════════════════════
 // Yotube_Send_Bot - Multi-Plan Edition
 // Plans: Channel, Friends, Admins
