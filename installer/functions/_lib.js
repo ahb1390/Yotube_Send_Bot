@@ -60,15 +60,11 @@ export function validateInstallerInput(raw, requireAdminPass = true) {
     throw new InstallerError('اطلاعات فرم معتبر نیست.', 400);
   }
   const accountId = String(raw.accountId || '').trim();
-  const cloudflareToken = String(raw.cloudflareToken || '').trim();
   const baleToken = String(raw.baleToken || '').trim();
   const adminPass = String(raw.adminPass || '');
 
   if (!/^[a-f0-9]{32}$/i.test(accountId)) {
-    throw new InstallerError('Account ID باید یک شناسه ۳۲ رقمی هگزادسیمال باشد.', 400, 'INVALID_ACCOUNT_ID');
-  }
-  if (cloudflareToken.length < 20 || cloudflareToken.length > 512 || /\s/.test(cloudflareToken)) {
-    throw new InstallerError('Cloudflare API Token خالی یا نامعتبر است.', 400, 'INVALID_CF_TOKEN');
+    throw new InstallerError('حساب Cloudflare انتخاب نشده یا شناسه آن معتبر نیست.', 400, 'INVALID_ACCOUNT_ID');
   }
   if (!/^[A-Za-z0-9:_-]{8,512}$/.test(baleToken)) {
     throw new InstallerError('توکن بله خالی یا دارای نویسه نامعتبر است.', 400, 'INVALID_BALE_TOKEN');
@@ -76,7 +72,7 @@ export function validateInstallerInput(raw, requireAdminPass = true) {
   if (requireAdminPass && (adminPass.length < 10 || adminPass.length > 128 || /[\u0000-\u001f\u007f]/.test(adminPass))) {
     throw new InstallerError('رمز مدیر باید بین ۱۰ تا ۱۲۸ نویسه و بدون نویسه کنترلی باشد.', 400, 'INVALID_ADMIN_PASS');
   }
-  return { accountId, cloudflareToken, baleToken, adminPass };
+  return { accountId, baleToken, adminPass };
 }
 
 function cloudflareErrorMessage(status, errors) {
@@ -208,12 +204,15 @@ async function baleRequest(token, method, body = undefined) {
 }
 
 export async function inspectCredentials(input) {
-  const tokenInfo = await verifyCloudflareToken(input.cloudflareToken, input.accountId);
-  const workersSubdomain = await getWorkersSubdomain(input.cloudflareToken, input.accountId);
+  const account = await cloudflareRequest(input.cloudflareAccessToken, '/accounts/' + input.accountId);
+  if (!account || String(account.id || '') !== input.accountId) {
+    throw new InstallerError('حساب انتخاب‌شده از طریق Cloudflare OAuth در دسترس نیست.', 403, 'ACCOUNT_NOT_AUTHORIZED');
+  }
+  const workersSubdomain = await getWorkersSubdomain(input.cloudflareAccessToken, input.accountId);
   const botInfo = await baleRequest(input.baleToken, 'getMe');
   const webhookInfo = await baleRequest(input.baleToken, 'getWebhookInfo');
   return {
-    tokenExpiresOn: tokenInfo.expires_on || null,
+    accountName: account.name || 'Cloudflare Account',
     workersSubdomain,
     bot: {
       name: botInfo.first_name || botInfo.username || 'ربات بله',
@@ -284,7 +283,7 @@ export async function runInstallation(input, emit) {
   let workerUrl = null;
 
   try {
-    emit('در حال بررسی توکن Cloudflare و ربات بله…');
+    emit('در حال بررسی دسترسی OAuth و ربات بله…');
     const inspected = await inspectCredentials(input);
     if (inspected.webhookConfigured) {
       throw new InstallerError(
@@ -296,13 +295,13 @@ export async function runInstallation(input, emit) {
 
     emit('در حال آماده‌سازی زیردامنه workers.dev…');
     const workersSubdomain = inspected.workersSubdomain ||
-      await ensureWorkersSubdomain(input.cloudflareToken, input.accountId);
+      await ensureWorkersSubdomain(input.cloudflareAccessToken, input.accountId);
 
     emit('در حال دریافت و کنترل یکپارچگی نسخه ربات…');
     const workerSource = await downloadPinnedWorkerSource();
 
     emit('در حال ساخت فضای ذخیره‌سازی KV…');
-    const namespace = await cloudflareRequest(input.cloudflareToken, accountPath + '/storage/kv/namespaces', {
+    const namespace = await cloudflareRequest(input.cloudflareAccessToken, accountPath + '/storage/kv/namespaces', {
       method: 'POST',
       jsonBody: { title: namespaceTitle }
     });
@@ -323,19 +322,19 @@ export async function runInstallation(input, emit) {
     form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }), 'metadata.json');
     form.append('worker.mjs', new Blob([workerSource], { type: 'application/javascript+module' }), 'worker.mjs');
     uploadAttempted = true;
-    await cloudflareRequest(input.cloudflareToken, accountPath + '/workers/scripts/' + scriptName, {
+    await cloudflareRequest(input.cloudflareAccessToken, accountPath + '/workers/scripts/' + scriptName, {
       method: 'PUT',
       body: form
     });
 
     emit('در حال فعال‌کردن نشانی عمومی Worker…');
-    await cloudflareRequest(input.cloudflareToken, accountPath + '/workers/scripts/' + scriptName + '/subdomain', {
+    await cloudflareRequest(input.cloudflareAccessToken, accountPath + '/workers/scripts/' + scriptName + '/subdomain', {
       method: 'POST',
       jsonBody: { enabled: true, previews_enabled: false }
     });
 
     emit('در حال تنظیم Cron پنج‌دقیقه‌ای…');
-    await cloudflareRequest(input.cloudflareToken, accountPath + '/workers/scripts/' + scriptName + '/schedules', {
+    await cloudflareRequest(input.cloudflareAccessToken, accountPath + '/workers/scripts/' + scriptName + '/schedules', {
       method: 'PUT',
       jsonBody: [{ cron: CRON }]
     });
@@ -381,7 +380,7 @@ export async function runInstallation(input, emit) {
     };
   } catch (error) {
     if (!webhookAttempted) {
-      await bestEffortCleanup(input.cloudflareToken, input.accountId, scriptName, uploadAttempted, namespaceId);
+      await bestEffortCleanup(input.cloudflareAccessToken, input.accountId, scriptName, uploadAttempted, namespaceId);
     }
     if (error instanceof InstallerError) throw error;
     throw new InstallerError(

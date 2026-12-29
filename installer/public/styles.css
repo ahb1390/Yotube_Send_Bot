@@ -65,3 +65,23 @@ a { color: inherit; } button, input { font: inherit; }
 footer { display: flex; justify-content: space-between; gap: 12px; padding: 22px 4px 0; color: #8791a1; font-size: 10px; }
 .hidden { display: none !important; }
 @media (max-width:560px) { .shell { width: min(100% - 22px,760px); padding-top: 16px; } .intro { padding-top: 37px; } .intro p { font-size: 13px; } .how-grid { grid-template-columns: repeat(2,1fr); } footer { flex-direction: column; gap: 3px; } .github-link { font-size: 11px; } }
+
+
+.auth-panel { padding: 18px; border: 1px solid #e3e9ef; border-radius: 14px; background: #f9fbfd; }
+.auth-status { margin-bottom: 14px; color: #647086; font-size: 13px; }
+.auth-status.success-text { color: #176345; }
+.auth-status.error-text { color: #a52e3b; }
+.button-cloudflare { display: flex; justify-content: center; gap: 12px; color: #1b3148; border: 1px solid #d5e0eb; background: #fff; text-decoration: none; }
+.button-cloudflare:hover { background: #f1f6fb; }
+.cf-mark { color: #e88327; font-size: 20px; }
+.account-panel { display: grid; gap: 10px; }
+.connected-line { display: flex; align-items: center; gap: 8px; color: #176345; font-size: 12px; }
+.connected-dot { width: 8px; height: 8px; border-radius: 50%; background: #1b9b6d; box-shadow: 0 0 0 4px rgba(27,155,109,.10); }
+.account-panel label { font-size: 12px; font-weight: 700; }
+.account-panel select,.readonly-input { width: 100%; min-height: 45px; padding: 9px 12px; border: 1px solid #dce2ea; border-radius: 10px; color: var(--ink); background: white; }
+.readonly-input { direction: ltr; text-align: left; color: #687487; font-family: ui-monospace, monospace; }
+.account-actions { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.link-button { padding: 0; border: 0; color: #647086; background: none; cursor: pointer; font-size: 11px; text-decoration: underline; }
+.muted-small { color: #8993a2; font-size: 10px; }
+.section-divider { display: flex; align-items: center; gap: 12px; margin: 24px 0 18px; color: var(--accent-dark); font-size: 12px; font-weight: 700; }
+.section-divider::before,.section-divider::after { content: ""; height: 1px; flex: 1; background: var(--line); }

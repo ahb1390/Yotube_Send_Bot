@@ -5,12 +5,25 @@ import {
   runInstallation,
   InstallerError
 } from '../_lib.js';
+import {
+  listAuthorizedAccounts,
+  readCloudflareSession
+} from '../_oauth.js';
 
-export async function onRequestPost({ request }) {
+export async function onRequestPost({ request, env }) {
   let input;
+  let session;
   try {
     assertSameOrigin(request);
+    session = await readCloudflareSession(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'نشست Cloudflare منقضی شده است؛ دوباره وارد شوید.' }, 401);
+    }
     input = await readInstallerInput(request);
+    const accounts = await listAuthorizedAccounts(session.accessToken);
+    if (!accounts.some((account) => account.id === input.accountId)) {
+      throw new InstallerError('حساب انتخاب‌شده در مجوز Cloudflare این نشست نیست. دوباره وارد شوید.', 403, 'ACCOUNT_NOT_AUTHORIZED');
+    }
   } catch (error) {
     const known = error instanceof InstallerError;
     return jsonResponse({
@@ -28,7 +41,10 @@ export async function onRequestPost({ request }) {
       };
 
       try {
-        const result = await runInstallation(input, (message) => send({ type: 'progress', message }));
+        const result = await runInstallation({
+          ...input,
+          cloudflareAccessToken: session.accessToken
+        }, (message) => send({ type: 'progress', message }));
         send({ type: 'done', result });
       } catch (error) {
         const known = error instanceof InstallerError;

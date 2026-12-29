@@ -23,34 +23,42 @@
     <section class="intro">
       <div class="eyebrow"><span class="pulse"></span> راه‌اندازی مستقل روی Cloudflare</div>
       <h1>رباتت را خودت نصب کن.</h1>
-      <p>اطلاعات حساب خودت را وارد کن؛ Worker، فضای KV، Secretها، زمان‌بندی و Webhook به‌صورت خودکار تنظیم می‌شوند.</p>
-      <div class="intro-tags"><span>بدون سرور جداگانه</span><span>بدون نصب دستی کد</span><span>نسخه ثابت و کنترل‌شده</span></div>
+      <p>ابتدا با حساب Cloudflare خودت وارد شو؛ بعد حساب موردنظر را انتخاب کن تا Worker، فضای KV، Secretها، زمان‌بندی و Webhook ساخته و تنظیم شوند.</p>
+      <div class="intro-tags"><span>ورود امن Cloudflare</span><span>بدون کپی Account ID</span><span>بدون API Token دستی</span></div>
     </section>
 
     <section class="main-card" aria-labelledby="form-title">
       <div class="card-heading">
-        <div><div class="step-kicker">مرحله ۰۱ / اطلاعات اتصال</div><h2 id="form-title">اتصال حساب‌ها</h2><p>اطلاعات فقط برای نصب در حساب‌های خودت استفاده می‌شوند.</p></div>
+        <div><div class="step-kicker">مرحله ۰۱ / ورود به Cloudflare</div><h2 id="form-title">اتصال حساب</h2><p>برای ادامه، اجازه دسترسی محدود به نصب‌کننده بده.</p></div>
         <div class="lock-mark" aria-hidden="true">⌑</div>
       </div>
 
-      <form id="installer-form" autocomplete="off">
-        <div class="field">
-          <label for="account-id">Cloudflare Account ID</label>
-          <input id="account-id" name="accountId" type="text" spellcheck="false" autocapitalize="off" placeholder="۳۲ نویسه شناسه حساب" required maxlength="32">
-          <small>از صفحه Overview حساب Cloudflare قابل مشاهده است.</small>
+      <div id="auth-panel" class="auth-panel">
+        <div class="auth-status" id="auth-status" role="status" aria-live="polite">در حال بررسی نشست Cloudflare…</div>
+        <a class="button button-cloudflare" id="login-button" href="/api/auth/start">
+          <span class="cf-mark" aria-hidden="true">☁</span>
+          <span>ورود با Cloudflare</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+        <div id="account-panel" class="account-panel hidden">
+          <div class="connected-line"><span class="connected-dot"></span><strong>حساب Cloudflare متصل شد</strong></div>
+          <label for="account-select">حسابی که Worker در آن ساخته می‌شود</label>
+          <select id="account-select"></select>
+          <label for="account-id-display">Account ID شناسایی‌شده</label>
+          <input id="account-id-display" class="readonly-input" type="text" readonly dir="ltr" aria-readonly="true">
+          <div class="account-actions">
+            <button type="button" id="logout-button" class="link-button">خروج از Cloudflare</button>
+            <span id="session-expiry" class="muted-small"></span>
+          </div>
         </div>
+      </div>
 
-        <div class="field">
-          <label for="cloudflare-token">Cloudflare API Token</label>
-          <input id="cloudflare-token" name="cloudflareToken" type="password" autocomplete="new-password" spellcheck="false" placeholder="توکن محدود و کوتاه‌مدت" required>
-          <small>روی Account فقط دسترسی Workers Scripts Write و Workers KV Storage Write لازم است. زمان انقضا را حدود یک روز تنظیم کن.</small>
-        </div>
-
+      <form id="installer-form" class="hidden" autocomplete="off">
+        <div class="section-divider"><span>مرحله ۰۲ / تنظیم ربات بله</span></div>
         <div class="field">
           <label for="bale-token">توکن ربات بله</label>
           <input id="bale-token" name="baleToken" type="password" autocomplete="new-password" spellcheck="false" placeholder="توکن دریافتی از بله" required>
         </div>
-
         <div class="field">
           <label for="admin-pass">رمز مدیر اصلی ربات</label>
           <input id="admin-pass" name="adminPass" type="password" autocomplete="new-password" placeholder="حداقل ۱۰ نویسه" required minlength="10" maxlength="128">
@@ -59,20 +67,20 @@
 
         <div class="security-note">
           <span class="note-icon" aria-hidden="true">!</span>
-          <div><strong>نکته امنیتی</strong><p>اطلاعات محرمانه در مرورگر ذخیره نمی‌شوند و در URL قرار نمی‌گیرند. برای نصب به Pages Function فرستاده می‌شوند و فقط هنگام اجرای همین درخواست پردازش می‌شوند. فقط از نسخه‌ای استفاده کن که خودت یا فرد مورداعتماد Deploy کرده است؛ مدیر سایت می‌تواند هنگام پردازش به این اطلاعات دسترسی فنی داشته باشد.</p></div>
+          <div><strong>دسترسی و امنیت</strong><p>ورود در دامنه رسمی Cloudflare انجام می‌شود. نصب‌کننده رمز حساب Cloudflare یا API Token دریافت نمی‌کند. نشست OAuth به شکل رمزگذاری‌شده در Cookie امن و HttpOnly نگهداری می‌شود. مدیر سایت از نظر فنی کنترل کد نصب‌کننده را دارد؛ فقط از نسخه‌ای استفاده کن که به آن اعتماد داری.</p></div>
         </div>
 
         <button class="button button-secondary" id="check-button" type="button"><span>بررسی اتصال‌ها</span><span aria-hidden="true">←</span></button>
         <div id="check-result" class="notice hidden" role="status" aria-live="polite"></div>
 
-        <label class="consent"><input id="consent" type="checkbox"><span>تأیید می‌کنم این حساب‌ها متعلق به من هستند و اجازه ساخت Worker، KV، Secretها، زمان‌بندی و ثبت Webhook را می‌دهم. اگر Account من هنوز workers.dev نداشته باشد، ساخت زیردامنه حساب را هم می‌پذیرم.</span></label>
-        <button class="button button-primary" id="install-button" type="submit" disabled><span>شروع نصب خودکار</span><span aria-hidden="true">↗</span></button>
+        <label class="consent"><input id="consent" type="checkbox"><span>تأیید می‌کنم حساب انتخاب‌شده متعلق به من است و اجازه ساخت Worker، KV، Secretها، زمان‌بندی و ثبت Webhook را می‌دهم.</span></label>
+        <button class="button button-primary" id="install-button" type="submit" disabled><span>ساخت ربات من</span><span aria-hidden="true">↗</span></button>
       </form>
     </section>
 
     <section id="progress-card" class="progress-card hidden" aria-labelledby="progress-title">
       <div class="card-heading compact">
-        <div><div class="step-kicker">مرحله ۰۲ / اجرای نصب</div><h2 id="progress-title">وضعیت راه‌اندازی</h2></div>
+        <div><div class="step-kicker">مرحله ۰۳ / اجرای نصب</div><h2 id="progress-title">وضعیت راه‌اندازی</h2></div>
         <span id="progress-state" class="state-chip">در حال اجرا</span>
       </div>
       <ol id="progress-list" class="progress-list" aria-live="polite"></ol>
@@ -82,7 +90,7 @@
     <section class="how-card">
       <h2>نصاب چه کارهایی انجام می‌دهد؟</h2>
       <div class="how-grid">
-        <div><span>۰۱</span><strong>اعتبارسنجی</strong><small>Cloudflare و ربات بله</small></div>
+        <div><span>۰۱</span><strong>ورود و انتخاب</strong><small>Cloudflare OAuth</small></div>
         <div><span>۰۲</span><strong>ساخت منابع</strong><small>KV و Worker اختصاصی</small></div>
         <div><span>۰۳</span><strong>تنظیمات</strong><small>Secret و Cron Trigger</small></div>
         <div><span>۰۴</span><strong>تحویل</strong><small>Webhook و آزمایش نهایی</small></div>

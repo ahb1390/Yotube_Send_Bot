@@ -1,72 +1,114 @@
 # نصب‌کننده خودکار Yotube_Send_Bot
 
-این پوشه یک پروژه مستقل Cloudflare Pages است. رابط فارسی در `public/` قرار دارد و API نصب از طریق Pages Functions در `functions/` اجرا می‌شود.
+این پوشه یک پروژه مستقل Cloudflare Pages است. رابط فارسی در `public/` قرار دارد و API نصب و ورود OAuth از طریق Pages Functions در `functions/` اجرا می‌شود.
 
-## استقرار روی Cloudflare Pages
+## استقرار Pages بدون اتصال GitHub
 
-۱. در Cloudflare وارد Workers & Pages شوید و یک Pages project جدید بسازید.
-۲. مخزن `ahb1390/Yotube_Send_Bot` را به Git متصل کنید.
-۳. شاخه انتشار را `main` انتخاب کنید.
-۴. تنظیمات Build:
+این پروژه از Direct Upload استفاده می‌کند و لازم نیست Cloudflare به مخزن GitHub متصل شود.
 
-| گزینه | مقدار |
+۱. پروژه Pages را از داشبورد Cloudflare ایجاد کن.
+۲. از مخزن عمومی، ZIP را دریافت و Extract کن.
+۳. وارد پوشه `installer` شو.
+۴. Wrangler را به حساب Cloudflare خودت متصل کن:
+
+~~~sh
+npx wrangler login
+~~~
+
+۵. پروژه را فقط یک بار بساز:
+
+~~~sh
+npx wrangler pages project create
+~~~
+
+نام پروژه را مثلاً `yout​ube-send-bot-installer` قرار بده و Production branch را `main` انتخاب کن.
+
+۶. از ریشه پوشه `installer`، سایت را منتشر کن:
+
+~~~sh
+npx wrangler pages deploy public --project-name=youtube-send-bot-installer
+~~~
+
+مهم است فرمان Deploy را از پوشه `installer` اجرا کنی، چون پوشه `functions` باید کنار `public` باشد تا Pages Functions هم منتشر شود. Drag & Drop داشبورد برای کامپایل پوشه Functions مناسب نیست.
+
+## ثبت Cloudflare OAuth Client
+
+نصاب دیگر API Token از کاربر نمی‌خواهد. ورود با OAuth انجام می‌شود.
+
+۱. در Cloudflare Dashboard وارد حسابی شو که مالک نصب‌کننده است.
+۲. به **Manage Account → OAuth clients** برو و **Create client** را انتخاب کن.
+۳. این تنظیمات را وارد کن:
+
+| فیلد | مقدار |
 |---|---|
-| Root directory | `installer` |
-| Build command | `exit 0` |
-| Build output directory | `public` |
-| Framework preset | None |
+| Client name | Yotube Send Bot Installer |
+| Response type | Code |
+| Grant type | Authorization Code |
+| Token endpoint authentication | Client Secret Basic |
+| Redirect URI | `https://YOUR-PAGES-DOMAIN/api/auth/callback` |
+| Scopes | `account.read`, `workers-platform.write` |
 
-پوشه `functions` باید در ریشه پروژه Pages باشد؛ آن را داخل `public` قرار ندهید. Cloudflare فایل‌های `public` را به‌عنوان فایل ایستا و مسیرهای `functions` را به‌عنوان Pages Functions منتشر می‌کند. برای پروژه‌های بدون Build که Pages Functions دارند، طبق راهنمای Cloudflare دستور `exit 0` را به‌عنوان Build command وارد کنید.
+هنگام ساخت Client، Client ID و Client Secret را ذخیره کن. Client Secret فقط همان موقع نمایش داده می‌شود.
 
-پس از Deploy، نشانی Pages را باز کنید. نیازی به Environment Variable، دیتابیس، Node.js یا سرویس خارجی دیگر برای خود نصب‌کننده نیست.
+۴. برای تست اولیه می‌توانی Visibility را Private نگه داری؛ در این حالت فقط اعضای حسابی که OAuth Client را ساخته‌اند می‌توانند وارد شوند.
+۵. برای استفاده عمومی توسط کاربران دیگر Cloudflare، باید Client را Public کنی. پیش از Public شدن، Cloudflare تأیید مالکیت دامنه Client URL را می‌خواهد. برای این کار از دامنه‌ای استفاده کن که مالک آن هستی و DNS آن را کنترل می‌کنی؛ دامنه پیش‌فرض `pages.dev` به‌تنهایی دامنه اختصاصی تو محسوب نمی‌شود. پس از تأیید دامنه، Cloudflare اجازه Public کردن Client را می‌دهد. تغییر Visibility به Public دائمی است.
 
-## مجوز توکن Cloudflare
+برای اطلاعات دقیق‌تر:
+- [Create your OAuth client](https://developers.cloudflare.com/fundamentals/oauth/create-an-oauth-client/)
+- [Integrate your OAuth client](https://developers.cloudflare.com/fundamentals/oauth/integrate-with-cloudflare/)
 
-کاربر نهایی باید در Account موردنظرش یک Custom API Token بسازد و فقط این Permissionها را روی همان Account فعال کند:
+## تنظیم Secrets در Pages
 
-- Workers Scripts Write
-- Workers KV Storage Write
+در Cloudflare Dashboard به **Workers & Pages → پروژه نصب‌کننده → Settings → Variables and Secrets → Production** برو و این مقادیر را اضافه کن:
 
-توکن را برای حدود یک روز تنظیم کند. نصب‌کننده توکن را ایجاد نمی‌کند؛ برای ساخت توکن از طریق API به مجوز جداگانه مدیریت API Token نیاز است و این مجوز برای نصب لازم نیست.
+| نام | مقدار |
+|---|---|
+| `CF_OAUTH_CLIENT_ID` | Client ID از Cloudflare OAuth |
+| `CF_OAUTH_CLIENT_SECRET` | Client Secret از Cloudflare OAuth |
+| `CF_OAUTH_REDIRECT_URI` | نشانی دقیق callback ثبت‌شده در OAuth Client |
+| `SESSION_SECRET` | یک مقدار تصادفی حداقل ۳۲ نویسه‌ای که خودت تولید می‌کنی |
 
-## فرایند نصب
+برای تولید SESSION_SECRET می‌توانی در Linux از دستور زیر استفاده کنی:
 
-۱. اعتبار Cloudflare API Token و Bot Token بله بررسی می‌شود.
-۲. اگر Account هنوز workers.dev نداشته باشد، نصب‌کننده تلاش می‌کند یک زیردامنه بسازد.
-۳. یک KV Namespace تازه ساخته می‌شود.
-۴. نسخه `worker.js` از Commit ثابت دریافت و Git blob SHA-1 آن کنترل می‌شود.
-۵. Worker اختصاصی با Binding به نام `YOUTUBE_BALE_DB` و Secretهای `BALE_TOKEN` و `ADMIN_PASS` منتشر می‌شود.
-۶. Cron Trigger با برنامه `*/5 * * * *` ثبت می‌شود.
-۷. مسیر عمومی Worker آزمایش می‌شود.
-۸. Webhook بله تنظیم و با `getWebhookInfo` تأیید می‌شود.
+~~~sh
+openssl rand -hex 32
+~~~
 
-نام Worker و KV تصادفی است تا برخورد نام یا بازنویسی Worker دیگری رخ ندهد. اگر نصب قبل از تلاش برای تغییر Webhook شکست بخورد، نصب‌کننده برای پاک‌کردن Worker و KV ساخته‌شده تلاش می‌کند؛ پاک‌سازی در صورت خطای API تضمین‌شده نیست.
+هر چهار مقدار را به‌صورت Secret ثبت کن؛ در کد یا فایل مخزن قرار نده. پس از ذخیره Secretها یک بار پروژه Pages را دوباره Deploy کن تا تنظیمات اعمال شود.
 
-## امنیت و حریم خصوصی
+## دسترسی‌هایی که کاربر در صفحه Cloudflare تأیید می‌کند
 
-- توکن Cloudflare، توکن بله و رمز مدیر در URL، localStorage، cookie، KV یا فایل ثبت نمی‌شوند.
-- مقادیر محرمانه فقط در بدنه درخواست HTTPS به Pages Function فرستاده می‌شوند و هنگام همان درخواست پردازش می‌شوند.
-- توکن‌ها در پاسخ‌های API یا پیام خطا بازگردانده نمی‌شوند.
-- API فقط درخواست POST از Origin همان Pages project را می‌پذیرد.
-- صفحه از کتابخانه، فونت، تحلیل‌گر و اسکریپت شخص ثالث استفاده نمی‌کند.
-- مدیر هاست Pages از نظر فنی می‌تواند کد Function را تغییر دهد یا داده‌های درخواست را هنگام پردازش مشاهده کند. کاربران فقط باید از نسخه‌ای استفاده کنند که خودشان یا فرد مورداعتمادشان Deploy کرده است.
+نصاب فقط این OAuth scopeها را درخواست می‌کند:
+
+- `account.read`: برای خواندن حساب‌های Cloudflare و انتخاب خودکار Account ID.
+- `workers-platform.write`: برای ساخت و پیکربندی Worker و منابع موردنیاز آن.
+
+نصاب از کاربر رمز ورود Cloudflare یا API Token نمی‌خواهد. Cloudflare صفحه Consent رسمی خودش را نمایش می‌دهد و کاربر حساب‌هایی را که اجازه دسترسی می‌دهد خودش انتخاب می‌کند.
+
+## جریان نصب
+
+۱. کاربر روی «ورود با Cloudflare» کلیک می‌کند.
+۲. Cloudflare کاربر را احراز هویت می‌کند و Consent را نمایش می‌دهد.
+۳. پس از بازگشت، نصب‌کننده فهرست حساب‌های مجاز را از API می‌گیرد و Account ID را از انتخاب حساب پر می‌کند.
+۴. کاربر توکن بله و رمز مدیر را وارد می‌کند.
+۵. نصاب KV و Worker را می‌سازد، Secretها را تنظیم می‌کند، Cron را فعال می‌کند و Webhook بله را ثبت و بررسی می‌کند.
+
+OAuth access token در Cookie امن، HttpOnly و رمزگذاری‌شده نگهداری می‌شود؛ در JavaScript، Local Storage، URL یا پاسخ API قرار نمی‌گیرد. نشست با خروج کاربر یا انقضای Access Token پایان می‌یابد. کاربر می‌تواند مجوز برنامه را نیز از بخش Connected Applications در Cloudflare لغو کند.
+
+## نکات امنیتی و محدودیت‌ها
+
+- Client Secret و SESSION_SECRET فقط در Pages Secrets قرار می‌گیرند.
+- OAuth از Authorization Code همراه PKCE (S256)، State، Cookie امن و بررسی Issuer استفاده می‌کند.
+- Account ID از فهرست حساب‌های مجاز نشست استخراج می‌شود و API در سمت سرور دوباره دسترسی به همان حساب را کنترل می‌کند.
+- توکن بله و رمز مدیر فقط در بدنه HTTPS به Pages Function فرستاده شده و در Worker نهایی به‌عنوان Secret ذخیره می‌شوند.
+- مدیر هاست Pages از نظر فنی می‌تواند کد Function را تغییر دهد یا داده‌های درخواست را هنگام پردازش مشاهده کند. کاربران باید فقط به نسخه‌ای اعتماد کنند که مالک و کد آن را می‌شناسند.
 - نصب‌کننده Webhook فعال قبلی را بدون اجازه جایگزین نمی‌کند.
-- توکن اولیه Cloudflare به Worker متصل نمی‌شود؛ فقط Secretهای موردنیاز خود ربات در Worker ثبت می‌شوند. انقضای توکن اولیه باعث توقف Worker نمی‌شود.
+- دسترسی OAuth پس از خروج از سایت از Cloudflare به‌صورت خودکار حذف نمی‌شود؛ خروج محلی Cookie نشست را پاک و در صورت امکان Access Token را Revoke می‌کند. مجوز برنامه را می‌توان از Connected Applications در Cloudflare لغو کرد.
 
 ## نسخه Worker
 
-- Commit: `15657b68b53ca46dee875da952ac132dfe5936d4`
+- Commit ثابت: `15657b68b53ca46dee875da952ac132dfe5936d4`
 - Git blob SHA-1 فایل worker.js: `7c291c39ddc3a3f7c168f0e0e0d4226f09571bcd`
 - نسخه ربات: `4.0.0`
 
-برای ارتقای نسخه، Commit ثابت و Git blob SHA در `functions/_lib.js` باید آگاهانه به‌روزرسانی شوند.
-
-## تست محلی
-
-از ریشه پوشه `installer`:
-
-~~~sh
-npx wrangler pages dev public
-~~~
-
-در حالت توسعه نیز درخواست‌ها باید از همان Origin صفحه انجام شوند. توکن واقعی حساب را در ابزارهای توسعه یا محیطی که کنترلش را ندارید وارد نکنید.
+برای ارتقای نسخه، Commit و Git blob SHA در `functions/_lib.js` باید آگاهانه به‌روزرسانی شوند.

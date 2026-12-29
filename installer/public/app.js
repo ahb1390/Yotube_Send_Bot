@@ -1,5 +1,12 @@
 (() => {
   const form = document.getElementById('installer-form');
+  const loginButton = document.getElementById('login-button');
+  const logoutButton = document.getElementById('logout-button');
+  const authStatus = document.getElementById('auth-status');
+  const accountPanel = document.getElementById('account-panel');
+  const accountSelect = document.getElementById('account-select');
+  const accountIdDisplay = document.getElementById('account-id-display');
+  const sessionExpiry = document.getElementById('session-expiry');
   const checkButton = document.getElementById('check-button');
   const installButton = document.getElementById('install-button');
   const checkResult = document.getElementById('check-result');
@@ -8,73 +15,150 @@
   const progressList = document.getElementById('progress-list');
   const progressState = document.getElementById('progress-state');
   const finalResult = document.getElementById('final-result');
-  const fields = {
-    accountId: document.getElementById('account-id'),
-    cloudflareToken: document.getElementById('cloudflare-token'),
-    baleToken: document.getElementById('bale-token'),
-    adminPass: document.getElementById('admin-pass')
-  };
+  const baleToken = document.getElementById('bale-token');
+  const adminPass = document.getElementById('admin-pass');
+
+  let authenticated = false;
   let checked = false;
   let busy = false;
 
-  function payload() {
-    return {
-      accountId: fields.accountId.value,
-      cloudflareToken: fields.cloudflareToken.value,
-      baleToken: fields.baleToken.value,
-      adminPass: fields.adminPass.value
+  function payload(includeAdminPass) {
+    const result = {
+      accountId: accountSelect.value,
+      baleToken: baleToken.value
     };
+    if (includeAdminPass) result.adminPass = adminPass.value;
+    return result;
   }
-  function checkPayload() {
-    return {
-      accountId: fields.accountId.value,
-      cloudflareToken: fields.cloudflareToken.value,
-      baleToken: fields.baleToken.value
-    };
-  }
+
   function showNotice(message, kind) {
     checkResult.textContent = message;
     checkResult.className = 'notice ' + kind;
   }
-  function clearSecrets() {
-    fields.cloudflareToken.value = '';
-    fields.baleToken.value = '';
-    fields.adminPass.value = '';
+
+  function clearBotSecrets() {
+    baleToken.value = '';
+    adminPass.value = '';
   }
+
   function resetCheck() {
     checked = false;
     installButton.disabled = true;
     checkResult.className = 'notice hidden';
   }
+
   function setBusy(value) {
     busy = value;
     checkButton.disabled = value;
     installButton.disabled = value || !checked || !consent.checked;
   }
 
+  function updateAccountId() {
+    accountIdDisplay.value = accountSelect.value || '';
+    resetCheck();
+  }
+
+  function showLoginState(message, error) {
+    authenticated = false;
+    authStatus.textContent = message;
+    authStatus.className = error ? 'auth-status error-text' : 'auth-status';
+    loginButton.classList.remove('hidden');
+    accountPanel.classList.add('hidden');
+    form.classList.add('hidden');
+    resetCheck();
+  }
+
+  function showAuthenticated(accounts, expiresAt) {
+    if (!Array.isArray(accounts) || accounts.length === 0) {
+      showLoginState('ورود انجام شد، اما هیچ حساب Cloudflare برای این برنامه مجاز نشده است.', true);
+      return;
+    }
+    authenticated = true;
+    authStatus.textContent = 'اتصال به Cloudflare برقرار است.';
+    authStatus.className = 'auth-status success-text';
+    loginButton.classList.add('hidden');
+    accountPanel.classList.remove('hidden');
+    form.classList.remove('hidden');
+    accountSelect.replaceChildren();
+
+    for (const account of accounts) {
+      const option = document.createElement('option');
+      option.value = account.id;
+      option.textContent = account.name + ' — ' + account.id;
+      accountSelect.appendChild(option);
+    }
+
+    accountSelect.addEventListener('change', updateAccountId);
+    updateAccountId();
+    if (expiresAt) {
+      const date = new Date(expiresAt);
+      sessionExpiry.textContent = 'اعتبار نشست تا ' + date.toLocaleTimeString('fa-IR');
+    }
+  }
+
+  async function loadSession() {
+    try {
+      const response = await fetch('/api/session', { cache: 'no-store', credentials: 'same-origin' });
+      const result = await response.json();
+      if (!result.configured) {
+        showLoginState(result.message || 'ورود Cloudflare هنوز توسط مدیر سایت تنظیم نشده است.', true);
+        loginButton.classList.add('hidden');
+        return;
+      }
+      if (!result.authenticated) {
+        showLoginState(result.message || 'برای شروع، با حساب Cloudflare وارد شوید.', false);
+        return;
+      }
+      showAuthenticated(result.accounts, result.expiresAt);
+      const params = new URLSearchParams(window.location.search);
+      if (params.has('cloudflare')) {
+        window.history.replaceState({}, document.title, window.location.pathname);
+      }
+    } catch {
+      showLoginState('بررسی نشست انجام نشد. صفحه را دوباره بارگذاری کنید.', true);
+    }
+  }
+
+  async function logout() {
+    if (busy) return;
+    logoutButton.disabled = true;
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: '{}'
+      });
+    } catch {
+      // Reload still clears the local user interface; server-side cookie expires on response if available.
+    }
+    window.location.replace('/');
+  }
+
   async function checkConnections() {
-    if (busy || !form.reportValidity()) return false;
+    if (busy || !authenticated || !form.reportValidity()) return false;
     resetCheck();
     setBusy(true);
     checkButton.querySelector('span').textContent = 'در حال بررسی…';
+
     try {
       const response = await fetch('/api/check', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        credentials: 'same-origin',
         cache: 'no-store',
-        body: JSON.stringify(checkPayload())
+        body: JSON.stringify(payload(false))
       });
       const result = await response.json();
       if (!response.ok || !result.ok) {
         showNotice(result.error || 'بررسی اتصال‌ها موفق نبود.', 'error');
+        if (response.status === 401) showLoginState('نشست Cloudflare منقضی شده است؛ دوباره وارد شوید.', true);
         return false;
       }
+
       checked = !result.checks.webhookConfigured;
-      const botName = result.checks.baleBot.username
-        ? result.checks.baleBot.name + ' (@' + result.checks.baleBot.username + ')'
-        : result.checks.baleBot.name;
-      let message = 'اتصال Cloudflare فعال است. ربات بله شناسایی شد: ' + botName + '.';
-      if (result.tokenExpiresOn) message += '\nانقضای توکن Cloudflare: ' + result.tokenExpiresOn;
+      let message = 'حساب Cloudflare تأیید شد: ' + result.checks.cloudflareAccount + '. ربات بله شناسایی شد: ' +
+        (result.checks.baleBot.username ? result.checks.baleBot.name + ' (@' + result.checks.baleBot.username + ')' : result.checks.baleBot.name) + '.';
       if (result.warnings && result.warnings.length) message += '\n' + result.warnings.join('\n');
       showNotice(message, result.warnings && result.warnings.length ? 'warning' : 'success');
       installButton.disabled = !checked || !consent.checked;
@@ -121,7 +205,7 @@
     next.textContent = 'اکنون در بله گفت‌وگوی خصوصی ربات را باز کن و رمز مدیر اصلی را به‌صورت یک پیام مستقل بفرست تا Owner ثبت شود.';
     finalResult.replaceChildren(title, intro, urlWrap, details, next);
     finalResult.classList.remove('hidden');
-    clearSecrets();
+    clearBotSecrets();
     checked = false;
     installButton.disabled = true;
   }
@@ -182,7 +266,7 @@
 
   async function startInstall(event) {
     event.preventDefault();
-    if (busy || !checked || !consent.checked || !form.reportValidity()) return;
+    if (busy || !authenticated || !checked || !consent.checked || !form.reportValidity()) return;
     setBusy(true);
     progressList.replaceChildren();
     finalResult.classList.add('hidden');
@@ -190,12 +274,14 @@
     progressState.textContent = 'در حال اجرا';
     progressState.className = 'state-chip';
     addProgress('درخواست نصب ارسال شد…');
+
     try {
       const response = await fetch('/api/install', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Accept': 'application/x-ndjson' },
+        credentials: 'same-origin',
         cache: 'no-store',
-        body: JSON.stringify(payload())
+        body: JSON.stringify(payload(true))
       });
       await consumeInstallStream(response);
     } catch (error) {
@@ -207,8 +293,20 @@
   }
 
   checkButton.addEventListener('click', checkConnections);
+  logoutButton.addEventListener('click', logout);
   form.addEventListener('submit', startInstall);
-  consent.addEventListener('change', () => { installButton.disabled = busy || !checked || !consent.checked; });
-  Object.values(fields).forEach((field) => field.addEventListener('input', resetCheck));
-  window.addEventListener('pagehide', clearSecrets);
+  consent.addEventListener('change', () => {
+    installButton.disabled = busy || !checked || !consent.checked;
+  });
+  baleToken.addEventListener('input', resetCheck);
+  adminPass.addEventListener('input', resetCheck);
+  accountSelect.addEventListener('change', updateAccountId);
+
+  const params = new URLSearchParams(window.location.search);
+  if (params.has('oauth_error')) {
+    showLoginState(params.get('oauth_error') || 'ورود Cloudflare کامل نشد.', true);
+    window.history.replaceState({}, document.title, window.location.pathname);
+  }
+  loadSession();
+  window.addEventListener('pagehide', clearBotSecrets);
 })();
