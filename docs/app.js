@@ -76,10 +76,7 @@
       accountChoice.appendChild(option);
     }
     accountChoiceWrap.classList.remove('hidden');
-    if (accountChoice.options.length) {
-      accountChoice.addEventListener('change', () => { accountId.value = accountChoice.value; });
-      accountId.value = accountChoice.value;
-    }
+    if (accountChoice.options.length) accountId.value = accountChoice.value;
     showMessage('چند حساب Cloudflare پیدا شد. یکی را از فهرست انتخاب کن یا شناسه آن را در کادر Account ID بگذار و دوباره نصب را بزن.', 'warning');
   }
 
@@ -151,6 +148,7 @@
     accountChoiceWrap.classList.add('hidden');
     showProgress();
     setBusy(true);
+    let keepTokenForAccountChoice = false;
 
     try {
       const response = await fetch(apiBase() + '/install', {
@@ -174,6 +172,7 @@
       catch { throw new Error('پاسخ سرویس پردازش قابل خواندن نبود.'); }
 
       if (response.status === 409 && Array.isArray(data.accounts) && data.accounts.length) {
+        keepTokenForAccountChoice = true;
         progressCard.classList.add('hidden');
         showMultipleAccounts(data.accounts);
         return;
@@ -188,8 +187,8 @@
       showFailure({ error: error && error.message ? error.message : 'ارتباط با سرویس پردازش قطع شد.' });
     } finally {
       setBusy(false);
-      // The API token is one-time setup material; do not keep it around after an attempt.
-      clearCloudflareToken();
+      // Preserve the token only when the user must select one of several accounts.
+      if (!keepTokenForAccountChoice) clearCloudflareToken();
     }
   }
 
