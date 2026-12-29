@@ -69,6 +69,12 @@
 
   function showMultipleAccounts(accounts) {
     accountChoice.replaceChildren();
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = 'یک حساب را انتخاب کن…';
+    placeholder.disabled = true;
+    placeholder.selected = true;
+    accountChoice.appendChild(placeholder);
     for (const account of accounts || []) {
       const option = document.createElement('option');
       option.value = account.id;
@@ -76,7 +82,7 @@
       accountChoice.appendChild(option);
     }
     accountChoiceWrap.classList.remove('hidden');
-    if (accountChoice.options.length) accountId.value = accountChoice.value;
+    accountId.value = '';
     showMessage('چند حساب Cloudflare پیدا شد. یکی را از فهرست انتخاب کن یا شناسه آن را در کادر Account ID بگذار و دوباره نصب را بزن.', 'warning');
   }
 
@@ -175,6 +181,13 @@
         keepTokenForAccountChoice = true;
         progressCard.classList.add('hidden');
         showMultipleAccounts(data.accounts);
+        return;
+      }
+      if (response.status === 409 && data.errorCode === 'ACCOUNT_ID_REQUIRED') {
+        keepTokenForAccountChoice = true;
+        progressCard.classList.add('hidden');
+        showMessage('حساب به‌صورت خودکار تشخیص داده نشد. Account ID را در کادر اختیاری وارد کن و دوباره نصب را بزن.', 'warning');
+        accountId.focus();
         return;
       }
       if (!response.ok || !data.ok) {
