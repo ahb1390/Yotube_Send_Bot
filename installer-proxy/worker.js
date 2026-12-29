@@ -120,7 +120,19 @@ async function readInput(request) {
   return { token, accountId, baleToken, adminPass };
 }
 
-async function cloudflare(token, method, path, body = undefined) {
+function publicCloudflareDiagnostic(error) {
+  const details = error && error.details;
+  if (!details || !details.cloudflareStatus) return null;
+  return {
+    stage: safeText(details.stage || "", 100),
+    endpoint: safeText(details.endpoint || "", 180),
+    httpStatus: details.cloudflareStatus,
+    cloudflareCode: details.cloudflareCode || null,
+    cloudflareMessage: safeText(details.cloudflareMessage || "", 240)
+  };
+}
+
+async function cloudflare(token, method, path, body = undefined, stage = "درخواست به Cloudflare") {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 25000);
   const headers = new Headers({
@@ -161,21 +173,40 @@ async function cloudflare(token, method, path, body = undefined) {
     const first = Array.isArray(data.errors) ? data.errors[0] : null;
     const code = first && first.code;
     const messages = Array.isArray(data.errors) ? data.errors.map((item) => item && item.message).filter(Boolean).join("; ") : "";
-    if (response.status === 401) throw new InstallError("توکن Cloudflare معتبر نیست یا منقضی شده است.", 401, "CF_TOKEN_INVALID");
-    if (response.status === 403) throw new InstallError("توکن Cloudflare مجوز کافی ندارد. دسترسی‌های Workers Scripts Edit، Workers KV Storage Edit و Account Settings Read را بررسی کن.", 403, "CF_PERMISSION_DENIED", { cloudflareCode: code });
-    if (response.status === 429) throw new InstallError("Cloudflare تعداد درخواست‌ها را محدود کرده است؛ کمی بعد دوباره تلاش کن.", 429, "CF_RATE_LIMIT");
+    const endpoint = (method.toUpperCase() + " " + path)
+      .replace(/\/accounts\/[a-f0-9]{32}/ig, "/accounts/:account_id")
+      .replace(/\/workers\/scripts\/[^/?]+/ig, "/workers/scripts/:script_name")
+      .replace(/\/storage\/kv\/namespaces\/[^/?]+/ig, "/storage/kv/namespaces/:namespace_id");
+    const diagnostic = {
+      stage: safeText(stage, 100),
+      endpoint: safeText(endpoint, 180),
+      cloudflareStatus: response.status,
+      cloudflareCode: code || null,
+      cloudflareMessage: safeText(messages || "", 240)
+    };
+
+    if (response.status === 401) throw new InstallError("توکن Cloudflare معتبر نیست یا منقضی شده است.", 401, "CF_TOKEN_INVALID", diagnostic);
+    if (response.status === 403) {
+      throw new InstallError(
+        "Cloudflare دسترسی مرحله «" + safeText(stage, 100) + "» را رد کرد. جزئیات درخواست در بخش نتیجه آمده است.",
+        403,
+        "CF_PERMISSION_DENIED",
+        diagnostic
+      );
+    }
+    if (response.status === 429) throw new InstallError("Cloudflare تعداد درخواست‌ها را محدود کرده است؛ کمی بعد دوباره تلاش کن.", 429, "CF_RATE_LIMIT", diagnostic);
     throw new InstallError(
       "Cloudflare عملیات را نپذیرفت" + (code ? " (کد " + code + ")" : "") + (messages ? ": " + safeText(messages, 250) : "."),
       response.status >= 500 ? 502 : 400,
       "CF_API_ERROR",
-      { cloudflareStatus: response.status, cloudflareCode: code }
+      diagnostic
     );
   }
   return data.result;
 }
 
 async function verifyToken(token) {
-  const result = await cloudflare(token, "GET", "/user/tokens/verify");
+  const result = await cloudflare(token, "GET", "/user/tokens/verify", undefined, "اعتبارسنجی API Token");
   if (!result || String(result.status || "").toLowerCase() !== "active") {
     throw new InstallError("توکن Cloudflare فعال نیست. از داشبورد یک توکن تازه بساز.", 401, "CF_TOKEN_INACTIVE");
   }
@@ -183,30 +214,88 @@ async function verifyToken(token) {
 
 async function resolveAccount(token, requestedId) {
   if (requestedId) {
-    const account = await cloudflare(token, "GET", "/accounts/" + requestedId);
+    const account = await cloudflare(
+      token,
+      "GET",
+      "/accounts/" + requestedId,
+      undefined,
+      "بررسی Account ID واردشده"
+    );
     if (!account || String(account.id || "") !== requestedId) {
       throw new InstallError("حساب Cloudflare با این شناسه پیدا نشد یا توکن به آن دسترسی ندارد.", 403, "ACCOUNT_NOT_ACCESSIBLE");
     }
     return { id: requestedId, name: account.name || requestedId };
   }
 
-  let result;
+  let accounts = [];
+  let membershipError = null;
   try {
-    result = await cloudflare(token, "GET", "/accounts?per_page=50&page=1");
-  } catch {
-    throw new InstallError("Account ID را وارد کن؛ فهرست حساب‌ها با این توکن قابل دریافت نیست.", 409, "ACCOUNT_ID_REQUIRED");
+    const memberships = await cloudflare(
+      token,
+      "GET",
+      "/memberships?status=accepted&per_page=50&page=1",
+      undefined,
+      "تشخیص خودکار Account ID از عضویت‌های کاربر"
+    );
+    const unique = new Map();
+    for (const membership of Array.isArray(memberships) ? memberships : []) {
+      const account = membership && membership.account;
+      const id = String(account && account.id || "");
+      if (!/^[a-f0-9]{32}$/i.test(id)) continue;
+      if (membership.status && membership.status !== "accepted") continue;
+      if (membership.api_access_enabled === false) continue;
+      unique.set(id, { id, name: safeText(account.name || id, 100) });
+    }
+    accounts = Array.from(unique.values());
+  } catch (error) {
+    membershipError = error;
   }
 
-  const accounts = Array.isArray(result) ? result : [];
-  if (accounts.length === 1) {
-    return { id: String(accounts[0].id), name: accounts[0].name || String(accounts[0].id) };
+  // Fallback for tokens/accounts where the account-list endpoint is available
+  // even when user membership enumeration is not.
+  if (!accounts.length) {
+    try {
+      const listed = await cloudflare(
+        token,
+        "GET",
+        "/accounts?per_page=50&page=1",
+        undefined,
+        "فهرست حساب‌های در دسترس"
+      );
+      const unique = new Map();
+      for (const account of Array.isArray(listed) ? listed : []) {
+        const id = String(account && account.id || "");
+        if (!/^[a-f0-9]{32}$/i.test(id)) continue;
+        unique.set(id, { id, name: safeText(account.name || id, 100) });
+      }
+      accounts = Array.from(unique.values());
+    } catch (listError) {
+      const diagnostics = [
+        publicCloudflareDiagnostic(membershipError),
+        publicCloudflareDiagnostic(listError)
+      ].filter(Boolean);
+      throw new InstallError(
+        "تشخیص خودکار حساب ممکن نشد. برای این قابلیت، مجوز User → Memberships → Read را در توکن فعال کن؛ یا Account ID را دستی در فرم وارد کن.",
+        409,
+        "ACCOUNT_ID_REQUIRED",
+        { diagnostics }
+      );
+    }
   }
+
+  if (accounts.length === 1) return accounts[0];
   if (accounts.length > 1) {
     throw new InstallError("چند حساب Cloudflare پیدا شد. یکی را از فهرست انتخاب کن یا Account ID آن را وارد کن.", 409, "MULTIPLE_ACCOUNTS", {
-      accounts: accounts.map((item) => ({ id: String(item.id), name: safeText(item.name || item.id, 100) }))
+      accounts: accounts.map((item) => ({ id: item.id, name: item.name }))
     });
   }
-  throw new InstallError("هیچ حسابی با این توکن پیدا نشد. مجوز Account Settings Read و محدوده حساب توکن را بررسی کن.", 409, "ACCOUNT_ID_REQUIRED");
+
+  throw new InstallError(
+    "هیچ حساب قابل دسترسی با این توکن پیدا نشد. محدوده Account توکن را بررسی کن یا Account ID را دستی وارد کن.",
+    409,
+    "ACCOUNT_ID_REQUIRED",
+    { diagnostics: [publicCloudflareDiagnostic(membershipError)].filter(Boolean) }
+  );
 }
 
 async function bale(token, method, body = undefined) {
@@ -243,7 +332,7 @@ async function bale(token, method, body = undefined) {
 
 async function ensureWorkersSubdomain(token, accountId) {
   try {
-    const existing = await cloudflare(token, "GET", "/accounts/" + accountId + "/workers/subdomain");
+    const existing = await cloudflare(token, "GET", "/accounts/" + accountId + "/workers/subdomain", undefined, "بررسی زیردامنه workers.dev");
     if (existing && existing.subdomain) return existing.subdomain;
   } catch (error) {
     if (!(error && error.details && error.details.cloudflareStatus === 404)) throw error;
@@ -253,7 +342,7 @@ async function ensureWorkersSubdomain(token, accountId) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const subdomain = "ytsb-" + randomHex(4);
     try {
-      const created = await cloudflare(token, "PUT", "/accounts/" + accountId + "/workers/subdomain", { subdomain });
+      const created = await cloudflare(token, "PUT", "/accounts/" + accountId + "/workers/subdomain", { subdomain }, "ساخت زیردامنه workers.dev");
       if (created && created.subdomain) return created.subdomain;
       return subdomain;
     } catch (error) {
@@ -302,7 +391,7 @@ async function fetchPinnedWorker() {
 }
 
 async function createNamespace(token, accountId, title) {
-  const result = await cloudflare(token, "POST", "/accounts/" + accountId + "/storage/kv/namespaces", { title });
+  const result = await cloudflare(token, "POST", "/accounts/" + accountId + "/storage/kv/namespaces", { title }, "ساخت فضای ذخیره‌سازی KV");
   if (!result || !result.id) throw new InstallError("Cloudflare فضای KV را ساخت اما شناسه آن را برنگرداند.", 502, "KV_NO_ID");
   return result;
 }
@@ -320,24 +409,24 @@ async function uploadWorker(token, accountId, scriptName, namespaceId, source, b
   };
   form.append("metadata", new Blob([JSON.stringify(metadata)], { type: "application/json" }), "metadata.json");
   form.append("worker.mjs", new Blob([source], { type: "application/javascript+module" }), "worker.mjs");
-  await cloudflare(token, "PUT", "/accounts/" + accountId + "/workers/scripts/" + scriptName, form);
+  await cloudflare(token, "PUT", "/accounts/" + accountId + "/workers/scripts/" + scriptName, form, "انتشار فایل Worker و Secretها");
 }
 
 async function enableWorkerUrl(token, accountId, scriptName) {
   const path = "/accounts/" + accountId + "/workers/scripts/" + scriptName + "/subdomain";
   try {
-    await cloudflare(token, "POST", path, { enabled: true });
+    await cloudflare(token, "POST", path, { enabled: true }, "فعال‌کردن نشانی workers.dev برای Worker");
   } catch (error) {
     const code = error && error.details && error.details.cloudflareCode;
     if (code !== 10405 && !/method not allowed/i.test(String(error && error.message || ""))) throw error;
-    await cloudflare(token, "PUT", path, { enabled: true });
+    await cloudflare(token, "PUT", path, { enabled: true }, "فعال‌کردن نشانی workers.dev برای Worker");
   }
 }
 
 async function setCron(token, accountId, scriptName) {
   await cloudflare(token, "PUT", "/accounts/" + accountId + "/workers/scripts/" + scriptName + "/schedules", [
     { cron: CRON }
-  ]);
+  ], "ثبت زمان‌بندی Cron");
 }
 
 async function waitForWorker(url) {
@@ -493,7 +582,9 @@ export default {
         error: known ? error.message : "نصب با خطای غیرمنتظره متوقف شد.",
         errorCode: known ? error.code : "UNEXPECTED_ERROR",
         accounts: known && error.details && Array.isArray(error.details.accounts) ? error.details.accounts : undefined,
-        workerUrl: known && error.details && error.details.workerUrl ? error.details.workerUrl : undefined
+        workerUrl: known && error.details && error.details.workerUrl ? error.details.workerUrl : undefined,
+        diagnostic: known ? publicCloudflareDiagnostic(error) : null,
+        diagnostics: known && error.details && Array.isArray(error.details.diagnostics) ? error.details.diagnostics : undefined
       }, known ? error.status : 500, cors || {});
     }
   }
