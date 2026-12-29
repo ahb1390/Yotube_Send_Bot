@@ -434,6 +434,8 @@
 
   async function launchInstall() {
     if (busy || !authenticated || !checked || !consent.checked || !form.reportValidity()) return;
+    lastError = null;
+    installResult = null;
     setBusy(true);
     showProgress();
     logs = [];
