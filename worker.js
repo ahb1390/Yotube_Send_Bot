@@ -16,6 +16,7 @@ const CONFIG = {
   PAGE_SIZE: 10,
   MAX_JOB_ATTEMPTS: 5,
   MAX_RESTORE_ATTEMPTS: 5,
+  MAX_RSS_PARSE_RETRIES: 5,
   RETRY_BASE_DELAY_MS: 60000,
   RETRY_MAX_DELAY_MS: 3600000,
   SHARD_SIZE: 50,
@@ -2887,6 +2888,7 @@ async function getRestoreJob(env, jobId) {
     if (job.attempts === undefined) job.attempts = 0;
     if (job.nextAttemptAt === undefined) job.nextAttemptAt = 0;
     if (job.ownerNotified === undefined) job.ownerNotified = false;
+    if (job.chunkCleanupPending === undefined) job.chunkCleanupPending = null;
     return job;
   } catch {
     return null;
@@ -2980,6 +2982,7 @@ async function createRestoreJob(env, chatId, validated) {
     totalChunks,
     chunkIndex: 0,
     itemIndex: 0,
+    chunkCleanupPending: null,
     attempts: 0,
     nextAttemptAt: 0,
     ownerNotified: false,
@@ -3025,7 +3028,62 @@ async function processRestoreJob(env, job, maxOps = CONFIG.RESTORE_BATCH_SIZE) {
   let processedNow = 0;
   job.status = 'pending';
 
-  while (processedNow < maxOps && job.chunkIndex < job.totalChunks) {
+  while (true) {
+    // Phase 2: Durable chunk cleanup MUST run before advancing past a completed chunk or treating it as missing
+    if (job.chunkCleanupPending && typeof job.chunkCleanupPending === 'object') {
+      const prevCleanup = { ...job.chunkCleanupPending };
+      const cleanupIndex = Number.isInteger(prevCleanup.chunkIndex) ? prevCleanup.chunkIndex : job.chunkIndex;
+      const cleanupKey = KV_KEYS.RESTORE_CHUNK(job.id, cleanupIndex);
+      const prevChunkIndex = job.chunkIndex;
+      const prevItemIndex = job.itemIndex;
+
+      try {
+        // Delete is idempotent in KV: retrying on an already-deleted chunk is safe
+        await env.YOUTUBE_BALE_DB.delete(cleanupKey);
+      } catch (delErr) {
+        // Keep chunkCleanupPending intact so next retry ONLY repeats cleanup (never re-runs ops)
+        return await markRestoreJobError(env, job, delErr, false);
+      }
+
+      const nextChunkIndex = Math.max(prevChunkIndex, cleanupIndex + 1);
+      job.chunkIndex = nextChunkIndex;
+      job.itemIndex = 0;
+      job.chunkCleanupPending = null;
+      job.attempts = 0;
+      job.nextAttemptAt = 0;
+      job.lastError = null;
+      const isNowComplete = job.chunkIndex >= job.totalChunks;
+      job.status = isNowComplete ? 'completed' : 'pending';
+      if (isNowComplete) {
+        job.completedAt = Date.now();
+      }
+
+      try {
+        await saveRestoreJob(env, job);
+      } catch (finalSaveErr) {
+        // Revert in-memory completion/advance so callers never falsely report completion.
+        // Persisted state in KV still has chunkCleanupPending set, so next retry skips missing-chunk safely.
+        job.chunkIndex = prevChunkIndex;
+        job.itemIndex = prevItemIndex;
+        job.chunkCleanupPending = prevCleanup;
+        job.completedAt = null;
+        return await markRestoreJobError(env, job, finalSaveErr, false);
+      }
+
+      if (isNowComplete) {
+        return job;
+      }
+      if (processedNow >= maxOps) {
+        return job;
+      }
+      continue;
+    }
+
+    if (job.chunkIndex >= job.totalChunks || processedNow >= maxOps) {
+      break;
+    }
+
+    // Phase 1: Execute operations inside current chunk
     const chunkKey = KV_KEYS.RESTORE_CHUNK(job.id, job.chunkIndex);
     let chunkRaw;
     try {
@@ -3100,27 +3158,55 @@ async function processRestoreJob(env, job, maxOps = CONFIG.RESTORE_BATCH_SIZE) {
     }
 
     if (job.itemIndex >= chunk.length) {
+      // Mark chunk completion durably BEFORE deleting the chunk key!
+      job.chunkCleanupPending = {
+        chunkIndex: job.chunkIndex,
+        chunkKey,
+        appliedAt: Date.now()
+      };
+      job.attempts = 0;
+      job.nextAttemptAt = 0;
+      job.lastError = null;
+      job.status = 'pending';
       try {
-        await env.YOUTUBE_BALE_DB.delete(chunkKey);
-      } catch (delErr) {
-        // Keep itemIndex at chunk.length so next retry only deletes the chunk without re-running ops
-        return await markRestoreJobError(env, job, delErr, false);
+        await saveRestoreJob(env, job);
+      } catch (preDelSaveErr) {
+        // Chunk was NOT deleted because completion state could not be saved durably yet
+        return await markRestoreJobError(env, job, preDelSaveErr, false);
       }
-      job.chunkIndex++;
-      job.itemIndex = 0;
+      // Loop continues immediately into Phase 2 cleanup
+      continue;
     }
+
+    // Batch limit reached mid-chunk: persist itemIndex safely
+    job.status = 'pending';
+    try {
+      await saveRestoreJob(env, job);
+    } catch (midSaveErr) {
+      return await markRestoreJobError(env, job, midSaveErr, false);
+    }
+    return job;
   }
 
-  if (job.chunkIndex >= job.totalChunks) {
+  if (job.chunkIndex >= job.totalChunks && !job.chunkCleanupPending) {
     job.status = 'completed';
     job.completedAt = Date.now();
     job.lastError = null;
     job.attempts = 0;
     job.nextAttemptAt = 0;
-    await saveRestoreJob(env, job);
+    try {
+      await saveRestoreJob(env, job);
+    } catch (doneSaveErr) {
+      job.completedAt = null;
+      return await markRestoreJobError(env, job, doneSaveErr, false);
+    }
   } else {
     job.status = 'pending';
-    await saveRestoreJob(env, job);
+    try {
+      await saveRestoreJob(env, job);
+    } catch (pendSaveErr) {
+      return await markRestoreJobError(env, job, pendSaveErr, false);
+    }
   }
 
   return job;
@@ -3657,24 +3743,38 @@ async function runCron(env) {
           }
           const safeMsg = sanitizeError(e, env);
           console.error(`[CRON] Error in ${channel.yt_id}:`, safeMsg);
+          const isParseTemp = Boolean(e && e.errorType === 'rss_parse_temporary');
           const isTempRssError = Boolean(
             e && (
               e.temporary === true ||
-              e.httpStatus === 429 ||
+              e.errorType === 'rss_temporary' ||
+              isParseTemp ||
+              e.name === 'AbortError' ||
+              e.name === 'TypeError' ||
               e.httpStatus === 408 ||
+              e.httpStatus === 425 ||
+              e.httpStatus === 429 ||
               (typeof e.httpStatus === 'number' && e.httpStatus >= 500)
             )
           );
           if (isTempRssError) {
             channel.rssRetryCount = (channel.rssRetryCount || 0) + 1;
-            const retryDelay = (e && Number.isFinite(e.retryAfterMs) && e.retryAfterMs > 0)
-              ? Math.min(e.retryAfterMs, CONFIG.RETRY_MAX_DELAY_MS)
-              : computeRetryDelayMs(channel.rssRetryCount);
-            channel.rssNextAttemptAt = Date.now() + retryDelay;
             channel.rssLastError = safeMsg;
-            channel.rssPermanentError = false;
+            channel.rssErrorType = isParseTemp ? 'parse' : 'network';
+            if (isParseTemp && channel.rssRetryCount >= CONFIG.MAX_RSS_PARSE_RETRIES) {
+              channel.rssPermanentError = true;
+              channel.rssFailedAt = Date.now();
+              channel.rssNextAttemptAt = 0;
+            } else {
+              const retryDelay = (e && Number.isFinite(e.retryAfterMs) && e.retryAfterMs > 0)
+                ? Math.min(e.retryAfterMs, CONFIG.RETRY_MAX_DELAY_MS)
+                : computeRetryDelayMs(channel.rssRetryCount);
+              channel.rssNextAttemptAt = Date.now() + retryDelay;
+              channel.rssPermanentError = false;
+            }
           } else {
             channel.rssPermanentError = true;
+            channel.rssErrorType = 'permanent';
             channel.rssFailedAt = Date.now();
             channel.rssNextAttemptAt = 0;
             channel.rssLastError = safeMsg;
@@ -3693,10 +3793,11 @@ async function runCron(env) {
 
         // RSS fetch succeeded: clear any previous retry/error state immediately
         let rssStateCleared = false;
-        if (channel.rssRetryCount || channel.rssNextAttemptAt || channel.rssLastError || channel.rssPermanentError || channel.rssFailedAt) {
+        if (channel.rssRetryCount || channel.rssNextAttemptAt || channel.rssLastError || channel.rssErrorType || channel.rssPermanentError || channel.rssFailedAt) {
           channel.rssRetryCount = 0;
           channel.rssNextAttemptAt = 0;
           channel.rssLastError = null;
+          channel.rssErrorType = null;
           channel.rssPermanentError = false;
           channel.rssFailedAt = null;
           rssStateCleared = true;
@@ -4663,10 +4764,8 @@ function shouldFallbackToText(photoErr) {
   if (photoErr.isBudgetExhausted) return false;
   if (photoErr.ambiguous) return false;
   if (photoErr.recipientPermanent) return false;
-  if (photoErr.errorType === 'auth_permanent' || photoErr.errorType === 'rate_limit' || photoErr.errorType === 'temporary' || photoErr.errorType === 'ambiguous') {
-    return false;
-  }
-  return true;
+  // Allow fallback ONLY on explicit non-ambiguous photo/media payload rejection
+  return photoErr.errorType === 'payload_permanent';
 }
 
 async function sendVideoToChannel(env, chatId, thumbnailUrl, captionText, videoUrl, videoId, budget = null) {
@@ -5249,31 +5348,89 @@ function parseDurationFromEntry(entry) {
   return null;
 }
 
+function parseRetryAfterMs(headerVal) {
+  if (!headerVal) return null;
+  const trimmed = String(headerVal).trim();
+  if (/^\d+$/.test(trimmed)) {
+    const secs = parseInt(trimmed, 10);
+    return Number.isFinite(secs) && secs > 0 ? secs * 1000 : null;
+  }
+  const dateTs = Date.parse(trimmed);
+  if (Number.isFinite(dateTs)) {
+    const diff = dateTs - Date.now();
+    return diff > 0 ? diff : null;
+  }
+  return null;
+}
+
+function validateRssXmlEnvelope(xml) {
+  if (typeof xml !== 'string' || xml.trim().length === 0) return false;
+  if (!/<feed\b[^>]*>/i.test(xml)) return false;
+  const isSelfClosing = /<feed\b[^>]*\/>/i.test(xml);
+  const hasClosingFeed = /<\/feed\s*>/i.test(xml);
+  if (!hasClosingFeed && !isSelfClosing) return false;
+  const openEntries = (xml.match(/<entry\b[^>]*>/gi) || []).length;
+  const closeEntries = (xml.match(/<\/entry\s*>/gi) || []).length;
+  if (openEntries !== closeEntries) return false;
+  return true;
+}
+
 async function fetchChannelInfo(channelId, budget = null) {
   const rssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`;
-  const res = await fetchWithBudget(rssUrl, { redirect: 'follow' }, CONFIG.FETCH_TIMEOUT, budget);
+  let res;
+  try {
+    res = await fetchWithBudget(rssUrl, { redirect: 'follow' }, CONFIG.FETCH_TIMEOUT, budget);
+  } catch (fetchErr) {
+    if (fetchErr && fetchErr.isBudgetExhausted) throw fetchErr;
+    fetchErr.temporary = true;
+    fetchErr.permanent = false;
+    fetchErr.errorType = 'rss_temporary';
+    throw fetchErr;
+  }
   
   if (!res.ok) {
     const err = new Error(`RSS HTTP ${res.status}`);
     err.httpStatus = res.status;
-    if (res.status === 429 || res.status === 408 || res.status >= 500) {
+    if (res.status === 408 || res.status === 425 || res.status === 429 || res.status >= 500) {
       err.temporary = true;
       err.permanent = false;
+      err.errorType = 'rss_temporary';
       const retryAfterRaw = res.headers && typeof res.headers.get === 'function'
         ? res.headers.get('retry-after')
         : null;
-      const retryAfterSec = retryAfterRaw ? parseInt(retryAfterRaw, 10) : NaN;
-      if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
-        err.retryAfterMs = retryAfterSec * 1000;
+      const retryAfterMs = parseRetryAfterMs(retryAfterRaw);
+      if (retryAfterMs !== null) {
+        err.retryAfterMs = retryAfterMs;
       }
     } else {
       err.temporary = false;
       err.permanent = true;
+      err.errorType = 'rss_permanent';
     }
     throw err;
   }
   
-  const xml = await res.text();
+  let xml;
+  try {
+    xml = await res.text();
+  } catch (bodyErr) {
+    const err = new Error(bodyErr?.name === 'AbortError' ? 'RSS body timeout' : `RSS body read failed: ${bodyErr?.message || 'network error'}`);
+    err.name = bodyErr?.name || 'Error';
+    err.httpStatus = res.status;
+    err.temporary = true;
+    err.permanent = false;
+    err.errorType = 'rss_temporary';
+    throw err;
+  }
+
+  if (!validateRssXmlEnvelope(xml)) {
+    const err = new Error('RSS invalid XML structure');
+    err.httpStatus = res.status;
+    err.temporary = true;
+    err.permanent = false;
+    err.errorType = 'rss_parse_temporary';
+    throw err;
+  }
   const feedHeader = xml.split(/<entry\b/i)[0] || xml;
   const nameMatch = feedHeader.match(/<author\b[^>]*>[\s\S]*?<name>([\s\S]*?)<\/name>/i)
     || feedHeader.match(/<name>([\s\S]*?)<\/name>/i)
@@ -5376,13 +5533,37 @@ function formatDuration(seconds) {
 // ═══════════════════════════════════════════════════════════════
 // Bale API Functions (Centralized Budget + Error Classification)
 // ═══════════════════════════════════════════════════════════════
-function classifyBaleError(httpStatus, data = {}, fallbackMsg = 'Request failed') {
+function classifyBaleError(httpStatus, data = {}, fallbackMsg = 'Request failed', options = {}) {
+  const isSideEffect = Boolean(options.isSideEffect);
+  const hasExplicitOkFalse = Boolean(options.hasExplicitOkFalse || (data && data.ok === false));
   const description = typeof data?.description === 'string' && data.description.trim()
     ? data.description.trim()
     : fallbackMsg;
   const err = new Error(description);
   err.description = description;
   err.httpStatus = httpStatus;
+
+  // For side-effecting send APIs (sendMessage/sendPhoto):
+  // If we did NOT get an explicit `{ ok: false }` JSON rejection on server errors (500/502/503/504),
+  // treat as ambiguous to avoid duplicate delivery from blind retries.
+  const isServerUncertainStatus = httpStatus === 500 || httpStatus === 502 || httpStatus === 503 || httpStatus === 504;
+  if (isSideEffect && isServerUncertainStatus && !hasExplicitOkFalse) {
+    err.errorType = 'ambiguous';
+    err.permanent = false;
+    err.temporary = true;
+    err.ambiguous = true;
+    return err;
+  }
+
+  // Also treat 502/504 with empty/missing description as ambiguous proxy failures on side-effect sends
+  const hasDesc = typeof data?.description === 'string' && data.description.trim().length > 0;
+  if (isSideEffect && (httpStatus === 502 || httpStatus === 504) && !hasDesc) {
+    err.errorType = 'ambiguous';
+    err.permanent = false;
+    err.temporary = true;
+    err.ambiguous = true;
+    return err;
+  }
 
   const isRecipientPermanent =
     /chat not found|user not found|forbidden|blocked|deactivated|invalid chat|bot was kicked|user is deleted|peer_id_invalid/i.test(description)
@@ -5420,18 +5601,84 @@ function classifyBaleError(httpStatus, data = {}, fallbackMsg = 'Request failed'
     return err;
   }
 
-  if (httpStatus === 504 && data?.ok !== false) {
-    err.errorType = 'ambiguous';
-    err.permanent = false;
-    err.temporary = true;
-    err.ambiguous = true;
-    return err;
-  }
-
   err.errorType = 'temporary';
   err.permanent = false;
   err.temporary = true;
   return err;
+}
+
+// Strict response parser distinguishing side-effect sends from read-only calls.
+// Never silently swallows broken/empty JSON on sendMessage/sendPhoto.
+async function parseBaleResponse(res, { isSideEffect = false, fallbackMsg = 'Request failed' } = {}) {
+  let rawText;
+  try {
+    if (typeof res.text === 'function') {
+      rawText = await res.text();
+    } else if (typeof res.json === 'function') {
+      const parsedDirect = await res.json();
+      rawText = JSON.stringify(parsedDirect);
+    } else {
+      throw new Error('Response body unreadable');
+    }
+  } catch (bodyErr) {
+    const err = new Error(bodyErr?.name === 'AbortError' ? 'Response body timeout' : 'Response body read interrupted');
+    err.name = bodyErr?.name || 'Error';
+    err.httpStatus = res.status;
+    err.permanent = false;
+    err.temporary = true;
+    if (isSideEffect) {
+      err.errorType = 'ambiguous';
+      err.ambiguous = true;
+    } else {
+      err.errorType = 'temporary';
+      err.ambiguous = false;
+    }
+    throw err;
+  }
+
+  let data = null;
+  let jsonValid = false;
+  if (typeof rawText === 'string' && rawText.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(rawText);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        data = parsed;
+        jsonValid = true;
+      }
+    } catch {
+      jsonValid = false;
+    }
+  }
+
+  // Case 1: Explicit confirmed success
+  if (res.ok && jsonValid && data.ok === true) {
+    return data;
+  }
+
+  // Case 2: Explicit API rejection (`ok: false` in valid JSON)
+  if (jsonValid && data.ok === false) {
+    throw classifyBaleError(res.status, data, fallbackMsg, { isSideEffect, hasExplicitOkFalse: true });
+  }
+
+  // Case 3: Missing / empty / corrupt / incomplete JSON or missing boolean `ok`
+  if (isSideEffect) {
+    const err = new Error(`Ambiguous Bale response (HTTP ${res.status}, invalid/incomplete body)`);
+    err.httpStatus = res.status;
+    err.errorType = 'ambiguous';
+    err.permanent = false;
+    err.temporary = true;
+    err.ambiguous = true;
+    throw err;
+  }
+
+  // Read-only / non-send APIs: treat invalid/incomplete body as normal temporary error
+  const err = new Error(`Temporary Bale response error (HTTP ${res.status})`);
+  err.httpStatus = res.status;
+  err.errorType = 'temporary';
+  err.permanent = false;
+  err.temporary = true;
+  err.ambiguous = false;
+  throw err;
 }
 
 async function safeAnswerCallback(token, callbackQueryId, text = null) {
@@ -5463,12 +5710,7 @@ async function sendToBale(token, chatId, text, keyboard = null, budget = null) {
     body: JSON.stringify(body)
   }, CONFIG.FETCH_TIMEOUT, budget);
   
-  const data = await res.json().catch(() => ({}));
-  
-  if (!res.ok || !data.ok) {
-    throw classifyBaleError(res.status, data, 'Send failed');
-  }
-  
+  await parseBaleResponse(res, { isSideEffect: true, fallbackMsg: 'Send failed' });
   return true;
 }
 
@@ -5491,12 +5733,7 @@ async function sendPhotoToBale(token, chatId, photoUrl, caption, keyboard = null
     body: JSON.stringify(body)
   }, CONFIG.FETCH_TIMEOUT, budget);
   
-  const data = await res.json().catch(() => ({}));
-  
-  if (!res.ok || !data.ok) {
-    throw classifyBaleError(res.status, data, 'Photo Send Failed');
-  }
-  
+  await parseBaleResponse(res, { isSideEffect: true, fallbackMsg: 'Photo Send Failed' });
   return true;
 }
 
@@ -5519,13 +5756,11 @@ async function editMessage(token, chatId, messageId, text, keyboard = null, budg
     body: JSON.stringify(body)
   }, CONFIG.FETCH_TIMEOUT, budget);
   
-  const data = await res.json().catch(() => ({}));
-  
-  if (!res.ok || !data.ok) {
-    if (data.description?.includes('message is not modified')) {
-      return true;
-    }
-    throw classifyBaleError(res.status, data, 'Edit Failed');
+  try {
+    await parseBaleResponse(res, { isSideEffect: false, fallbackMsg: 'Edit Failed' });
+  } catch (err) {
+    if (err?.description?.includes('message is not modified')) return true;
+    throw err;
   }
   
   return true;
@@ -5550,13 +5785,11 @@ async function editMessageCaption(token, chatId, messageId, caption, keyboard = 
     body: JSON.stringify(body)
   }, CONFIG.FETCH_TIMEOUT, budget);
   
-  const data = await res.json().catch(() => ({}));
-  
-  if (!res.ok || !data.ok) {
-    if (data.description?.includes('message is not modified')) {
-      return true;
-    }
-    throw classifyBaleError(res.status, data, 'Edit Caption Failed');
+  try {
+    await parseBaleResponse(res, { isSideEffect: false, fallbackMsg: 'Edit Caption Failed' });
+  } catch (err) {
+    if (err?.description?.includes('message is not modified')) return true;
+    throw err;
   }
   
   return true;
@@ -5576,10 +5809,10 @@ async function answerCallbackQuery(token, callbackQueryId, text = null, budget =
     body: JSON.stringify(body)
   }, CONFIG.FETCH_TIMEOUT, budget);
   
-  const data = await res.json().catch(() => ({}));
-  
-  if (!res.ok || !data.ok) {
-    console.error('[ANSWER_CALLBACK_ERROR]', sanitizeError(data.description || 'Failed', { BALE_TOKEN: token }));
+  try {
+    await parseBaleResponse(res, { isSideEffect: false, fallbackMsg: 'Failed' });
+  } catch (err) {
+    console.error('[ANSWER_CALLBACK_ERROR]', sanitizeError(err, { BALE_TOKEN: token }));
   }
   
   return true;
@@ -5588,48 +5821,28 @@ async function answerCallbackQuery(token, callbackQueryId, text = null, budget =
 async function getMe(token, budget = null) {
   const url = `https://tapi.bale.ai/bot${token}/getMe`;
   const res = await fetchWithBudget(url, {}, CONFIG.FETCH_TIMEOUT, budget);
-  const data = await res.json().catch(() => ({}));
-  
-  if (!res.ok || !data.ok) {
-    throw classifyBaleError(res.status, data, 'Failed to get bot info');
-  }
-  
+  const data = await parseBaleResponse(res, { isSideEffect: false, fallbackMsg: 'Failed to get bot info' });
   return data.result;
 }
 
 async function getChat(token, chatId, budget = null) {
   const url = `https://tapi.bale.ai/bot${token}/getChat?chat_id=${encodeURIComponent(chatId)}`;
   const res = await fetchWithBudget(url, {}, CONFIG.FETCH_TIMEOUT, budget);
-  const data = await res.json().catch(() => ({}));
-  
-  if (!res.ok || !data.ok) {
-    throw classifyBaleError(res.status, data, 'Failed to get chat info');
-  }
-  
+  const data = await parseBaleResponse(res, { isSideEffect: false, fallbackMsg: 'Failed to get chat info' });
   return data.result;
 }
 
 async function getChatMember(token, chatId, userId, budget = null) {
   const url = `https://tapi.bale.ai/bot${token}/getChatMember?chat_id=${encodeURIComponent(chatId)}&user_id=${encodeURIComponent(userId)}`;
   const res = await fetchWithBudget(url, {}, CONFIG.FETCH_TIMEOUT, budget);
-  const data = await res.json().catch(() => ({}));
-  
-  if (!res.ok || !data.ok) {
-    throw classifyBaleError(res.status, data, 'Failed to get chat member info');
-  }
-  
+  const data = await parseBaleResponse(res, { isSideEffect: false, fallbackMsg: 'Failed to get chat member info' });
   return data.result;
 }
 
 async function getWebhookInfo(token, budget = null) {
   const url = `https://tapi.bale.ai/bot${token}/getWebhookInfo`;
   const res = await fetchWithBudget(url, {}, CONFIG.FETCH_TIMEOUT, budget);
-  const data = await res.json().catch(() => ({}));
-  
-  if (!res.ok || !data.ok) {
-    throw classifyBaleError(res.status, data, 'Failed to get webhook info');
-  }
-  
+  const data = await parseBaleResponse(res, { isSideEffect: false, fallbackMsg: 'Failed to get webhook info' });
   return data.result;
 }
 
