@@ -1,59 +1,165 @@
-# Yotube Send Bot Installer Proxy
+# راهنمای Worker پردازشگر نصاب
 
-این Worker تنها سرویس پردازش نصب است. رابط وب در پوشه `docs/` و روی GitHub Pages میزبانی می‌شود؛ Cloudflare Pages، OAuth، Durable Objects و دیتابیس لازم نیستند.
+این پوشه شامل Worker واسطی است که درخواست‌های نصب خودکار Yotube Send Bot را پردازش می‌کند.
 
-## Deploy
+رابط وب نصب در پوشه `docs/` و روی GitHub Pages میزبانی می‌شود. این Worker با APIهای Cloudflare و بله ارتباط برقرار می‌کند و منابع لازم را در حساب Cloudflare کاربری که در حال نصب است می‌سازد.
 
-پیش‌نیاز: Node.js و Wrangler.
+## جایگاه در معماری پروژه
 
-~~~sh
+| جزء | محل اجرا | مسئولیت |
+|---|---|---|
+| صفحه نصب | GitHub Pages | دریافت اطلاعات و نمایش نتیجه |
+| Worker پردازشگر | حساب Cloudflare نگه‌دارنده نصاب | اجرای عملیات نصب |
+| Worker اصلی ربات | حساب Cloudflare کاربر | اجرای ربات بله |
+| KV Namespace | حساب Cloudflare کاربر | نگهداری اطلاعات ربات |
+
+Worker پردازشگر را با Worker اصلی ربات اشتباه نگیرید. این دو کاربرد و محل اجرای متفاوت دارند.
+
+## انتشار Worker پردازشگر
+
+پیش‌نیازها:
+
+- Node.js
+- حساب Cloudflare
+- Wrangler
+
+از ریشه مخزن اجرا کنید:
+
+```bash
 npx wrangler login
 npx wrangler deploy --config installer-proxy/wrangler.toml
-~~~
+```
 
-پس از Deploy، نشانی شبیه این دریافت می‌کنی:
+پس از انتشار، نشانی‌ای شبیه نمونه زیر دریافت می‌کنید:
 
-~~~text
+```text
 https://ytsb-installer-proxy.YOUR-SUBDOMAIN.workers.dev
-~~~
+```
 
-این نشانی را در فایل `docs/config.js` جایگزین مقدار نمونه کن:
+نشانی واقعی را در فایل `docs/config.js` قرار دهید:
 
-~~~js
+```js
 window.YTSB_INSTALLER_API = "https://ytsb-installer-proxy.YOUR-SUBDOMAIN.workers.dev";
-~~~
+```
 
-سپس تغییر را در GitHub ثبت کن تا GitHub Pages به‌روزرسانی شود.
+پس از ثبت تغییر، GitHub Pages به‌روزرسانی می‌شود.
 
-## API Token Permissions
+## متغیرهای تنظیمات
 
-دکمه «ساخت توکن آماده» در سایت، صفحه رسمی Cloudflare را با این سه Permission از پیش انتخاب‌شده باز می‌کند:
+در فایل `wrangler.toml` متغیر زیر تعریف شده است:
 
-- Account / Workers Scripts / Edit
-- Account / Workers KV Storage / Edit
-- Account / Account Settings / Read
-- User / Memberships / Read (برای تشخیص خودکار Account ID)
-- User / User Details / Read (برای احراز دسترسی در مسیر تشخیص حساب)
+```toml
+[vars]
+ALLOWED_ORIGINS = "https://ahb1390.github.io"
+```
 
-کاربر باید تاریخ انقضا را در فرم Cloudflare روی یک روز تنظیم کند. لینک قالب فقط فیلدهای فرم ساخت توکن را از پیش پر می‌کند؛ کاربر همچنان باید در Cloudflare ساخت توکن را تأیید کند.
+فقط درخواست‌هایی از Originهای موجود در این فهرست مجازند. اگر دامنه صفحه نصب عوض شد، مقدار را به‌روزرسانی و Worker را دوباره Deploy کنید.
 
-## Endpoints
+## مجوزهای API Token
 
-- `GET /health` — بررسی ساده در دسترس بودن پردازشگر.
-- `POST /install` — بررسی توکن Cloudflare و بله، تشخیص حساب، ساخت KV، انتشار Worker، تنظیم Secretها و Cron، ثبت Webhook و بررسی نهایی.
+دکمه ساخت توکن در صفحه نصب، فرم Cloudflare را با این پنج Permission آماده می‌کند:
 
-توکن Cloudflare در هدر `Authorization: Bearer` ارسال می‌شود. در بدنه فقط Account ID اختیاری، توکن بله و رمز مدیر قرار می‌گیرند. این Worker اطلاعات را ذخیره نمی‌کند و هیچ داده محرمانه‌ای را لاگ نمی‌کند.
+| محدوده | مجوز | کاربرد |
+|---|---|---|
+| Account | Workers Scripts — Edit | انتشار Worker و تنظیمات آن |
+| Account | Workers KV Storage — Edit | ایجاد و حذف KV Namespace |
+| Account | Account Settings — Read | خواندن تنظیمات حساب |
+| User | Memberships — Read | خواندن عضویت‌های کاربر و تشخیص حساب |
+| User | User Details — Read | دسترسی به اطلاعات کاربری لازم برای تشخیص حساب |
 
-## Security
+برای تشخیص خودکار حساب، هر دو مجوز بخش User لازم‌اند. در صورت ندادن این مجوزها، کاربر می‌تواند Account ID را در فرم به‌صورت دستی وارد کند.
 
-- درخواست‌های نصب فقط از Originهای موجود در `ALLOWED_ORIGINS` پذیرفته می‌شوند.
-- محدودیت تلاش best-effort بر اساس IP اعمال می‌شود.
-- Cloudflare API Token به Worker نصب‌شده منتقل نمی‌شود؛ فقط `BALE_TOKEN` و `ADMIN_PASS` به‌صورت Secret در Worker نهایی ثبت می‌شوند.
-- اگر Account ID خالی باشد، نصاب ابتدا از endpoint رسمی /memberships و با مجوزهای User / Memberships / Read و User / User Details / Read حساب‌های قابل دسترس را شناسایی می‌کند؛ اگر چند حساب در دسترس باشد، فهرست آن‌ها را برمی‌گرداند. در صورت ردشدن درخواست به‌دلیل احراز هویت یا مجوز، جزئیات همان درخواست نمایش داده می‌شود و امکان واردکردن دستی Account ID باقی می‌ماند.
-- خطاهای 403 از Cloudflare با مرحله نصب، endpoint، HTTP status، کد و پیام API به صفحه نتیجه منتقل می‌شوند تا علت ردشدن درخواست مبهم نماند.
-- نصب‌کننده یک نام تصادفی برای Worker و KV می‌سازد تا منابع قبلی بازنویسی نشوند.
-- برای تست سلامت workers.dev تا ۳۰ ثانیه صبر می‌کند تا انتشار Route فرصت تکمیل داشته باشد. اگر فقط تست سلامت شکست بخورد، Worker و KV را حذف نمی‌کند و URL و جزئیات آخرین پاسخ را نمایش می‌دهد؛ در این وضعیت Webhook بله هنوز ثبت نشده است.
-- سایر خطاهای پیش از ثبت Webhook باعث پاک‌سازی منابع ایجادشده در همان تلاش می‌شوند. اگر ثبت Webhook شروع شده باشد، منابع نگه داشته می‌شوند تا نشانی وبهوک به Worker حذف‌شده اشاره نکند.
-- API Token فقط برای همان عملیات استفاده می‌شود. پس از پایان نصب، آن را از Cloudflare Revoke کن.
+تاریخ انقضای API Token در فرم Cloudflare توسط کاربر تعیین می‌شود؛ راهنمای نصب پیشنهاد می‌کند انقضا روی یک روز قرار بگیرد و توکن پس از نصب موفق لغو شود.
 
-برای اضافه‌کردن دامنه GitHub Pages یا دامنه سفارشی دیگر، مقدار `ALLOWED_ORIGINS` در فایل Wrangler را تغییر بده و دوباره Deploy کن.
+## مسیرهای سرویس
+
+### `GET /health`
+
+بررسی ساده برای اطمینان از در دسترس بودن Worker پردازشگر.
+
+پاسخ موفق:
+
+```json
+{
+  "ok": true,
+  "service": "ytsb-installer-proxy",
+  "version": "1.0.0"
+}
+```
+
+### `POST /install`
+
+عملیات نصب را اجرا می‌کند.
+
+توکن Cloudflare در هدر زیر ارسال می‌شود:
+
+```http
+Authorization: Bearer <CLOUDFLARE_API_TOKEN>
+```
+
+بدنه درخواست شامل این فیلدها است:
+
+| فیلد | توضیح |
+|---|---|
+| `accountId` | شناسه حساب Cloudflare؛ اختیاری |
+| `baleToken` | توکن بازوی بله |
+| `adminPass` | رمز مدیر اصلی |
+
+درخواست از Origin صفحه GitHub Pages و با HTTPS ارسال می‌شود.
+
+## مراحل اجرای نصب
+
+پردازشگر به‌ترتیب این کارها را انجام می‌دهد:
+
+1. اعتبار و فعال‌بودن API Token را بررسی می‌کند.
+2. اگر Account ID دستی وارد شده باشد، همان حساب را بررسی می‌کند؛ در غیر این صورت عضویت‌های کاربر را برای تشخیص حساب می‌خواند.
+3. توکن بازوی بله را با `getMe` بررسی می‌کند.
+4. Webhook فعلی بازو را می‌خواند تا در پایان بتواند جایگزینی آن را گزارش کند.
+5. نسخه ثابت `worker.js` را از Commit مشخص‌شده دریافت و Git blob SHA-1 آن را بررسی می‌کند.
+6. زیردامنه `workers.dev` حساب را بررسی می‌کند.
+7. یک KV Namespace جدید با نام تصادفی می‌سازد.
+8. Worker اصلی ربات را با Binding به KV و Secretهای `BALE_TOKEN` و `ADMIN_PASS` منتشر می‌کند.
+9. نشانی `workers.dev` را برای Worker فعال می‌کند.
+10. Cron پنج‌دقیقه‌ای را ثبت می‌کند.
+11. تا ۳۰ ثانیه برای پاسخ آزمایشی Worker صبر می‌کند.
+12. Webhook بله را تنظیم و با `getWebhookInfo` تأیید می‌کند.
+
+هر نصب نام تصادفی Worker و KV خودش را دارد و منابع نصب قبلی را بازنویسی نمی‌کند.
+
+## رفتار خطا و پاک‌سازی
+
+- اگر نصب پیش از ساخت منابع متوقف شود، چیزی برای پاک‌سازی وجود ندارد.
+- در خطاهای معمول پیش از ثبت Webhook، پردازشگر برای حذف Worker و KV ایجادشده در همان تلاش اقدام می‌کند.
+- اگر تست سلامت Worker پس از ۳۰ ثانیه موفق نشود، Worker و KV نگه داشته می‌شوند تا کاربر بتواند آن‌ها را در داشبورد Cloudflare بررسی کند. در این حالت Webhook بله هنوز تنظیم نشده است.
+- پس از شروع درخواست `setWebhook` منابع حفظ می‌شوند تا Webhook به Worker حذف‌شده اشاره نکند.
+- خطاهای Cloudflare همراه با نام مرحله، Endpoint، HTTP Status، کد و پیام API به رابط وب برگردانده می‌شوند.
+- در صورت نیاز به انتخاب حساب، فهرست حساب‌های قابل دسترس به صفحه نصب بازگردانده می‌شود.
+
+## رفتار امنیتی
+
+- Origin درخواست با مقدار `ALLOWED_ORIGINS` تطبیق داده می‌شود.
+- محدودیت تلاش بر اساس IP به‌صورت best-effort اعمال می‌شود.
+- API Token کاربر در KV یا فایل ذخیره نمی‌شود و در لاگ‌ها نوشته نمی‌شود.
+- Token فقط برای درخواست‌های همان نصب استفاده می‌شود و به Worker نهایی منتقل نمی‌شود.
+- در Worker نهایی فقط `BALE_TOKEN` و `ADMIN_PASS` به‌صورت Secret تنظیم می‌شوند.
+- بدنه پاسخ‌ها Cache نمی‌شود و هدرهای محافظتی برای پاسخ JSON تنظیم شده‌اند.
+- مالک حسابی که این Worker پردازشگر را اجرا می‌کند به کد آن دسترسی دارد؛ برای استفاده عمومی، فقط نسخه‌ای را منتشر کنید که خودتان نگهداری و بررسی می‌کنید.
+
+## به‌روزرسانی
+
+پس از دریافت تغییرات مخزن، از ریشه پروژه اجرا کنید:
+
+```bash
+npx wrangler deploy --config installer-proxy/wrangler.toml
+```
+
+اگر Origin مجاز یا نشانی پردازشگر تغییر کرده است، به‌ترتیب `wrangler.toml` و `docs/config.js` را نیز به‌روزرسانی کنید.
+
+## پیوندهای مرتبط
+
+- [صفحه نصب](https://ahb1390.github.io/Yotube_Send_Bot/)
+- [راهنمای اصلی نصب](../INSTALL.md)
+- [راهنمای انتشار GitHub Pages](../docs/README.md)
+- [مخزن پروژه](https://github.com/ahb1390/Yotube_Send_Bot)
+- [Cloudflare API Tokens](https://developers.cloudflare.com/fundamentals/api/get-started/create-token/)
+- [Cloudflare Workers API](https://developers.cloudflare.com/api/resources/workers/)
