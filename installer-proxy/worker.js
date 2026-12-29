@@ -396,8 +396,8 @@ async function install(input) {
     const namespace = await createNamespace(token, account.id, namespaceTitle);
     namespaceId = namespace.id;
 
-    await uploadWorker(token, account.id, scriptName, namespaceId, source, baleToken, adminPass);
     scriptCreated = true;
+    await uploadWorker(token, account.id, scriptName, namespaceId, source, baleToken, adminPass);
 
     await enableWorkerUrl(token, account.id, scriptName);
     await setCron(token, account.id, scriptName);
