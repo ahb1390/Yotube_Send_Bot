@@ -318,8 +318,7 @@ export async function runInstallation(input, emit) {
         { type: 'kv_namespace', name: 'YOUTUBE_BALE_DB', namespace_id: namespaceId },
         { type: 'secret_text', name: 'BALE_TOKEN', text: input.baleToken },
         { type: 'secret_text', name: 'ADMIN_PASS', text: input.adminPass }
-      ],
-      workers_dev: true
+      ]
     };
     form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }), 'metadata.json');
     form.append('worker.mjs', new Blob([workerSource], { type: 'application/javascript+module' }), 'worker.mjs');
