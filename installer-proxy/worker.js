@@ -446,21 +446,54 @@ async function setCron(token, accountId, scriptName) {
 }
 
 async function waitForWorker(url) {
-  for (let attempt = 0; attempt < 10; attempt++) {
+  // workers.dev route propagation can take longer than the initial upload response.
+  // Wait for up to 30 seconds and keep a safe diagnostic of the last probe.
+  const startedAt = Date.now();
+  let lastHttpStatus = null;
+  let lastBody = "";
+  let lastError = "";
+  const maxAttempts = 15;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
       const response = await fetch(url + "/", {
         method: "GET",
-        headers: { "Cache-Control": "no-cache", "Accept": "text/plain" },
+        headers: {
+          "Cache-Control": "no-cache, no-store",
+          "Accept": "text/plain"
+        },
         redirect: "follow"
       });
       const body = await response.text();
-      if (response.ok && body.includes("Bot is running")) return true;
-    } catch {
-      // The workers.dev route may need a little time to propagate.
+      lastHttpStatus = response.status;
+      lastBody = safeText(body, 180);
+      lastError = "";
+
+      if (response.ok && body.includes("Bot is running")) {
+        return {
+          ok: true,
+          attempts: attempt + 1,
+          elapsedMs: Date.now() - startedAt,
+          httpStatus: response.status
+        };
+      }
+    } catch (error) {
+      lastError = safeText(error && error.message || "Network request failed", 180);
     }
-    if (attempt < 9) await new Promise((resolve) => setTimeout(resolve, 900));
+
+    if (attempt + 1 < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
   }
-  return false;
+
+  return {
+    ok: false,
+    attempts: maxAttempts,
+    elapsedMs: Date.now() - startedAt,
+    httpStatus: lastHttpStatus,
+    responseBody: lastBody,
+    networkError: lastError
+  };
 }
 
 async function cleanup(token, accountId, scriptName, scriptCreated, namespaceId) {
@@ -509,12 +542,13 @@ async function install(input) {
     await setCron(token, account.id, scriptName);
 
     workerUrl = "https://" + scriptName + "." + subdomain + ".workers.dev";
-    if (!await waitForWorker(workerUrl)) {
+    const health = await waitForWorker(workerUrl);
+    if (!health.ok) {
       throw new InstallError(
-        "Worker ساخته شد اما پاسخ آزمایشی آن آماده نشد. ممکن است انتشار هنوز در حال تکمیل باشد.",
+        "Worker در Cloudflare ساخته و منتشر شده، اما پس از ۳۰ ثانیه هنوز پاسخ آزمایشی مورد انتظار را نداد. منابع ساخته‌شده عمداً نگه داشته شدند تا بتوانی URL و وضعیت Worker را بررسی کنی؛ Webhook بله هنوز تنظیم نشده است.",
         502,
         "WORKER_HEALTH_FAILED",
-        { workerUrl, scriptName, namespaceTitle }
+        { workerUrl, scriptName, namespaceTitle, health }
       );
     }
 
@@ -548,7 +582,10 @@ async function install(input) {
   } catch (error) {
     // Before changing the Bale webhook, remove only resources created in this attempt.
     // Once setWebhook has been attempted, preserve the Worker so a partial setup can be repaired.
-    if (!webhookAttempted && account) {
+    // Keep a deployed Worker and KV when only the public workers.dev health
+    // probe fails. The route may still be propagating and the returned URL is
+    // useful for manual inspection. Other pre-webhook failures are cleaned up.
+    if (!webhookAttempted && account && !(error instanceof InstallError && error.code === "WORKER_HEALTH_FAILED")) {
       await cleanup(token, account.id, scriptName, scriptCreated, namespaceId);
     }
     if (error instanceof InstallError) {
@@ -600,7 +637,8 @@ export default {
         accounts: known && error.details && Array.isArray(error.details.accounts) ? error.details.accounts : undefined,
         workerUrl: known && error.details && error.details.workerUrl ? error.details.workerUrl : undefined,
         diagnostic: known ? (publicCloudflareDiagnostic(error) || (error.details && error.details.diagnostic) || null) : null,
-        diagnostics: known && error.details && Array.isArray(error.details.diagnostics) ? error.details.diagnostics : undefined
+        diagnostics: known && error.details && Array.isArray(error.details.diagnostics) ? error.details.diagnostics : undefined,
+        health: known && error.details && error.details.health ? error.details.health : undefined
       }, known ? error.status : 500, cors || {});
     }
   }
