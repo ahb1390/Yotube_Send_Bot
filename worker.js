@@ -9,9 +9,28 @@ const CONFIG = {
   SESSION_TTL: 300,
   ADMIN_SESSION_TTL: 86400,
   DELIVERY_BATCH_SIZE: 5,
-  MAX_SUBREQUESTS: 45,
+  MAX_SUBREQUESTS: 40,
+  MAX_CONCURRENT_FETCHES: 6,
+  MAX_REDIRECTS: 5,
   CRON_INTERVAL: 300000,
   PAGE_SIZE: 10,
+  MAX_JOB_ATTEMPTS: 5,
+  RETRY_BASE_DELAY_MS: 60000,
+  RETRY_MAX_DELAY_MS: 3600000,
+  SHARD_SIZE: 50,
+  BULK_ADD_BATCH_SIZE: 5,
+  BULK_ADD_CHUNK_SIZE: 50,
+  BULK_ADD_WEBHOOK_BUDGET: 15,
+  RESTORE_BATCH_SIZE: 15,
+  RESTORE_CHUNK_SIZE: 50,
+  UI_CURSOR_TTL: 3600,
+  UPDATE_DEDUP_TTL: 86400,
+  RECENT_PROCESSED_IDS_LIMIT: 30,
+  MAX_EMPTY_LIST_PAGES: 5,
+  KV_RETRY_DELAY_MS: 1100,
+  MAX_CAPTION_TITLE_LEN: 250,
+  MAX_CAPTION_CHANNEL_LEN: 100,
+  MAX_ERROR_LOG_LEN: 200,
 };
 
 const KV_KEYS = {
@@ -26,35 +45,199 @@ const KV_KEYS = {
   DELIVERY_JOB: (id) => `delivery_job:${id}`,
   DELIVERY_JOBS_LIST: 'delivery_jobs_list',
   USER_SESSION: (id) => `user_session:${id}`,
+  LIST_CURSOR: (chatId, listName) => `ui_cursor:${chatId}:${listName}`,
+  PROCESSED_UPDATE: (id) => `processed_update:${id}`,
+  QUEUE_META: (name) => `queue_meta:${name}`,
+  QUEUE_SHARD: (name, shard) => `queue_shard:${name}:${shard}`,
+  BULK_ADD_JOB: (id) => `bulk_add_job:${id}`,
+  BULK_ADD_CHUNK: (id, idx) => `bulk_add_chunk:${id}:${idx}`,
+  RESTORE_JOB: (id) => `restore_job:${id}`,
+  RESTORE_CHUNK: (id, idx) => `restore_chunk:${id}:${idx}`,
 };
+
+const QUEUE_NAMES = {
+  DELIVERY: 'delivery_jobs',
+  FAILED: 'failed_jobs',
+  BULK_ADD: 'bulk_add_jobs',
+  RESTORE: 'restore_jobs',
+};
+
+const VALID_PLANS = new Set(['channel', 'friends', 'admins']);
+const YT_CHANNEL_ID_RE = /^UC[a-zA-Z0-9_-]{22}$/;
+const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const CHAT_ID_RE = /^-?\d+$/;
+const CHANNEL_DEST_RE = /^(@[a-zA-Z0-9_]{3,}|-?\d+)$/;
+
+class BudgetExhaustedError extends Error {
+  constructor(message = 'Execution subrequest budget exhausted') {
+    super(message);
+    this.name = 'BudgetExhaustedError';
+    this.isBudgetExhausted = true;
+    this.temporary = true;
+  }
+}
+
+function createExecutionBudget(maxSubrequests = CONFIG.MAX_SUBREQUESTS, maxConcurrent = CONFIG.MAX_CONCURRENT_FETCHES) {
+  return {
+    limit: maxSubrequests,
+    maxConcurrent,
+    used: 0,
+    inFlight: 0,
+    kvOps: 0,
+    canAfford(count = 1) {
+      return (this.used + count) <= this.limit;
+    },
+    get remaining() {
+      return Math.max(0, this.limit - this.used);
+    },
+    consume(count = 1) {
+      if ((this.used + count) > this.limit) {
+        throw new BudgetExhaustedError();
+      }
+      this.used += count;
+    }
+  };
+}
+
+function sanitizeError(err, env = null) {
+  let msg = '';
+  if (typeof err === 'string') {
+    msg = err;
+  } else if (err && typeof err.message === 'string') {
+    msg = err.message;
+  } else {
+    msg = String(err || 'Unknown error');
+  }
+  if (env && env.BALE_TOKEN) {
+    msg = msg.split(env.BALE_TOKEN).join('[REDACTED_TOKEN]');
+  }
+  if (env && env.ADMIN_PASS) {
+    msg = msg.split(env.ADMIN_PASS).join('[REDACTED_PASS]');
+  }
+  msg = msg.replace(/\/bot[^/\s]+/gi, '/bot[REDACTED]');
+  msg = msg.replace(/[\r\n]+/g, ' ').trim();
+  if (msg.length > CONFIG.MAX_ERROR_LOG_LEN) {
+    msg = msg.slice(0, CONFIG.MAX_ERROR_LOG_LEN) + '…';
+  }
+  return msg || 'Unknown error';
+}
+
+function safeSecretEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || b.length === 0) {
+    return false;
+  }
+  const len = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < len; i++) {
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+
+function isFeedbackCallbackData(data) {
+  return typeof data === 'string' && (data.startsWith('watched:') || data.startsWith('dislike:'));
+}
+
+function isKvRateLimitError(err) {
+  const msg = String(err?.message || err || '');
+  return /429|too many requests|rate limit|limit exceeded/i.test(msg);
+}
+
+function isTransientWebhookError(err) {
+  if (!err) return false;
+  if (err.isTransient === true || err.temporary === true || err.isBudgetExhausted === true) return true;
+  if (err.name === 'AbortError' || err.name === 'TypeError') return true;
+  const status = err.httpStatus;
+  if (typeof status === 'number' && (status === 429 || status >= 500 || status === 408)) return true;
+  const msg = String(err.message || err);
+  if (/kv|timeout|abort|network|fetch failed|429|500|502|503|504|temporar|rate limit|internal/i.test(msg)) {
+    return true;
+  }
+  return false;
+}
+
+async function kvPutSafe(env, key, value, options = undefined) {
+  try {
+    return await env.YOUTUBE_BALE_DB.put(key, value, options);
+  } catch (err) {
+    if (isKvRateLimitError(err) && CONFIG.KV_RETRY_DELAY_MS > 0) {
+      await new Promise((resolve) => setTimeout(resolve, CONFIG.KV_RETRY_DELAY_MS));
+      return await env.YOUTUBE_BALE_DB.put(key, value, options);
+    }
+    throw err;
+  }
+}
 
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     
     if (request.method === 'POST' && (url.pathname === '/webhook' || url.pathname === '/')) {
+      let update;
       try {
-        const update = await request.json();
+        update = await request.json();
+      } catch (e) {
+        console.error('[WEBHOOK INVALID JSON]');
+        return new Response('OK', { status: 200 });
+      }
+      
+      if (!update || typeof update !== 'object' || Array.isArray(update)) {
+        return new Response('OK', { status: 200 });
+      }
+      
+      // Fast path for feedback callbacks: ZERO KV operations (no update_id lookup/write)
+      if (update.callback_query && isFeedbackCallbackData(update.callback_query.data)) {
+        try {
+          await handleCallbackQuery(env, update.callback_query);
+          return new Response('OK', { status: 200 });
+        } catch (e) {
+          console.error('[WEBHOOK FEEDBACK ERROR]', sanitizeError(e, env));
+          return new Response('OK', { status: 200 });
+        }
+      }
+      
+      const hasUpdateId = update.update_id !== undefined && update.update_id !== null && String(update.update_id).length > 0;
+      const updateId = hasUpdateId ? String(update.update_id) : null;
+      
+      try {
+        if (updateId) {
+          const seenRaw = await env.YOUTUBE_BALE_DB.get(KV_KEYS.PROCESSED_UPDATE(updateId));
+          if (seenRaw) {
+            return new Response('OK', { status: 200 });
+          }
+        }
         
         if (update.callback_query) {
           await handleCallbackQuery(env, update.callback_query);
+        } else if (update.message && update.message.chat && update.message.chat.id !== undefined) {
+          const message = update.message;
+          const chatId = String(message.chat.id);
+          const chatType = message.chat.type;
+          const text = typeof message.text === 'string' ? message.text.trim() : '';
+          const document = message.document;
+          await routeMessage(env, chatId, chatType, text, document, message);
+        } else {
           return new Response('OK', { status: 200 });
         }
         
-        if (!update.message) return new Response('OK', { status: 200 });
-        
-        const message = update.message;
-        const chatId = String(message.chat.id);
-        const chatType = message.chat.type;
-        const text = (message.text || '').trim();
-        const document = message.document;
-        
-        await routeMessage(env, chatId, chatType, text, document, message);
+        if (updateId) {
+          try {
+            await kvPutSafe(env, KV_KEYS.PROCESSED_UPDATE(updateId), JSON.stringify({
+              status: 'done',
+              at: Date.now()
+            }), { expirationTtl: CONFIG.UPDATE_DEDUP_TTL });
+          } catch (dedupErr) {
+            console.error('[WEBHOOK DEDUP WRITE ERROR]', sanitizeError(dedupErr, env));
+          }
+        }
         
         return new Response('OK', { status: 200 });
       } catch (e) {
-        console.error('[WEBHOOK ERROR]', e);
-        return new Response('OK', { status: 200 });
+        console.error('[WEBHOOK ERROR]', sanitizeError(e, env));
+        if (isTransientWebhookError(e)) {
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        return new Response('Internal Error', { status: 500 });
       }
     }
     
@@ -166,6 +349,343 @@ async function setOwner(env, chatId) {
 }
 
 // ═══════════════════════════════════════════════════════════════
+// KV Pagination & Sharded Queue Helpers
+// ═══════════════════════════════════════════════════════════════
+async function kvListPage(env, prefix, cursor = null, limit = CONFIG.PAGE_SIZE) {
+  let currentCursor = cursor || undefined;
+  let emptyPages = 0;
+
+  while (true) {
+    const res = await env.YOUTUBE_BALE_DB.list({
+      prefix,
+      cursor: currentCursor,
+      limit
+    });
+    const keys = Array.isArray(res.keys) ? res.keys : [];
+    const listComplete = Boolean(res.list_complete);
+    const nextCursor = listComplete ? null : (res.cursor || null);
+
+    if (keys.length > 0 || listComplete) {
+      return {
+        keys,
+        cursor: nextCursor,
+        list_complete: listComplete,
+        rawCursorUsed: currentCursor || null
+      };
+    }
+
+    if (!nextCursor) {
+      const err = new Error('KV list returned incomplete without cursor');
+      err.temporary = true;
+      throw err;
+    }
+
+    emptyPages++;
+    if (emptyPages >= CONFIG.MAX_EMPTY_LIST_PAGES) {
+      return {
+        keys: [],
+        cursor: nextCursor,
+        list_complete: false,
+        rawCursorUsed: currentCursor || null
+      };
+    }
+    currentCursor = nextCursor;
+  }
+}
+
+async function listAllByPrefix(env, prefix, mapFn = null) {
+  const items = [];
+  let cursor = null;
+
+  while (true) {
+    const page = await env.YOUTUBE_BALE_DB.list({
+      prefix,
+      cursor: cursor || undefined,
+      limit: 100
+    });
+    const keys = Array.isArray(page.keys) ? page.keys : [];
+    for (const key of keys) {
+      const raw = await env.YOUTUBE_BALE_DB.get(key.name);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      items.push(mapFn ? mapFn(parsed, key.name) : parsed);
+    }
+    if (page.list_complete) {
+      break;
+    }
+    if (!page.cursor) {
+      const err = new Error('KV list returned incomplete without cursor');
+      err.temporary = true;
+      throw err;
+    }
+    cursor = page.cursor;
+  }
+
+  return items;
+}
+
+async function getUiCursorState(env, chatId, listName) {
+  const raw = await env.YOUTUBE_BALE_DB.get(KV_KEYS.LIST_CURSOR(chatId, listName));
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && Array.isArray(parsed.cursors)) return parsed;
+  } catch {}
+  return null;
+}
+
+async function saveUiCursorState(env, chatId, listName, state) {
+  await kvPutSafe(
+    env,
+    KV_KEYS.LIST_CURSOR(chatId, listName),
+    JSON.stringify({ cursors: state.cursors, updatedAt: Date.now() }),
+    { expirationTtl: CONFIG.UI_CURSOR_TTL }
+  );
+}
+
+async function loadPaginatedRecords(env, chatId, listName, prefix, requestedPage = 0, limit = CONFIG.PAGE_SIZE) {
+  let page = Number.isInteger(requestedPage) && requestedPage >= 0 ? requestedPage : 0;
+  let state = await getUiCursorState(env, chatId, listName);
+  let restarted = false;
+
+  if (page === 0 || !state) {
+    if (page > 0 && !state) restarted = true;
+    page = 0;
+    state = { cursors: [null], updatedAt: Date.now() };
+  } else if (state.cursors[page] === undefined) {
+    restarted = true;
+    page = 0;
+    state = { cursors: [null], updatedAt: Date.now() };
+  }
+
+  const cursor = state.cursors[page] || null;
+  const pageRes = await kvListPage(env, prefix, cursor, limit);
+
+  const items = [];
+  for (const key of pageRes.keys) {
+    const raw = await env.YOUTUBE_BALE_DB.get(key.name);
+    if (!raw) continue;
+    try {
+      items.push(JSON.parse(raw));
+    } catch {}
+  }
+
+  const hasNext = !pageRes.list_complete && Boolean(pageRes.cursor);
+  if (hasNext) {
+    state.cursors[page + 1] = pageRes.cursor;
+  }
+  await saveUiCursorState(env, chatId, listName, state);
+
+  return {
+    items,
+    page,
+    hasPrev: page > 0,
+    hasNext,
+    listComplete: pageRes.list_complete,
+    restarted
+  };
+}
+
+// Reusable Sharded FIFO/Index Queue (no unbounded JSON arrays, no KV.list when idle)
+async function getQueueMeta(env, queueName) {
+  const raw = await env.YOUTUBE_BALE_DB.get(KV_KEYS.QUEUE_META(queueName));
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function saveQueueMeta(env, queueName, meta) {
+  await kvPutSafe(env, KV_KEYS.QUEUE_META(queueName), JSON.stringify(meta));
+}
+
+async function getQueueShard(env, queueName, shardNum) {
+  const raw = await env.YOUTUBE_BALE_DB.get(KV_KEYS.QUEUE_SHARD(queueName, shardNum));
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+async function saveQueueShard(env, queueName, shardNum, ids) {
+  if (!ids || ids.length === 0) {
+    await env.YOUTUBE_BALE_DB.delete(KV_KEYS.QUEUE_SHARD(queueName, shardNum));
+  } else {
+    await kvPutSafe(env, KV_KEYS.QUEUE_SHARD(queueName, shardNum), JSON.stringify(ids));
+  }
+}
+
+async function enqueueToShardQueue(env, queueName, id) {
+  const meta = (await getQueueMeta(env, queueName)) || {
+    hasPending: false,
+    headShard: 0,
+    tailShard: 0,
+    count: 0,
+    shardSize: CONFIG.SHARD_SIZE
+  };
+
+  let targetShard = meta.tailShard || 0;
+  let shard = await getQueueShard(env, queueName, targetShard);
+
+  if (shard.includes(id)) {
+    if (!meta.hasPending) {
+      meta.hasPending = true;
+      await saveQueueMeta(env, queueName, meta);
+    }
+    return { added: false, shard: targetShard };
+  }
+
+  if (shard.length >= (meta.shardSize || CONFIG.SHARD_SIZE)) {
+    targetShard = (meta.tailShard || 0) + 1;
+    shard = [];
+  }
+
+  shard.push(id);
+  await saveQueueShard(env, queueName, targetShard, shard);
+
+  meta.tailShard = Math.max(meta.tailShard || 0, targetShard);
+  if (!meta.hasPending) {
+    meta.headShard = Math.min(meta.headShard ?? targetShard, targetShard);
+    meta.hasPending = true;
+  }
+  meta.count = (meta.count || 0) + 1;
+  await saveQueueMeta(env, queueName, meta);
+  return { added: true, shard: targetShard };
+}
+
+async function removeFromShardQueue(env, queueName, id, knownShard = null) {
+  const meta = await getQueueMeta(env, queueName);
+  if (!meta) return false;
+
+  const startShard = knownShard !== null ? knownShard : (meta.headShard || 0);
+  const endShard = knownShard !== null ? knownShard : (meta.tailShard || 0);
+
+  let removed = false;
+  for (let s = startShard; s <= endShard; s++) {
+    const shard = await getQueueShard(env, queueName, s);
+    const idx = shard.indexOf(id);
+    if (idx !== -1) {
+      shard.splice(idx, 1);
+      await saveQueueShard(env, queueName, s, shard);
+      removed = true;
+      break;
+    }
+  }
+
+  if (!removed) return false;
+
+  meta.count = Math.max(0, (meta.count || 1) - 1);
+  let head = meta.headShard || 0;
+  const tail = meta.tailShard || 0;
+  while (head <= tail) {
+    const headItems = await getQueueShard(env, queueName, head);
+    if (headItems.length > 0) break;
+    head++;
+  }
+  if (head > tail) {
+    meta.headShard = tail;
+    meta.hasPending = false;
+    meta.count = 0;
+  } else {
+    meta.headShard = head;
+    meta.hasPending = true;
+  }
+  await saveQueueMeta(env, queueName, meta);
+  return true;
+}
+
+async function getNextShardQueueEntries(env, queueName, maxShards = 2) {
+  const meta = await getQueueMeta(env, queueName);
+  if (!meta || !meta.hasPending) {
+    return { entries: [], meta: meta || { hasPending: false, count: 0, headShard: 0, tailShard: 0 } };
+  }
+
+  const entries = [];
+  let head = meta.headShard || 0;
+  const tail = meta.tailShard || 0;
+  let metaDirty = false;
+  let shardsChecked = 0;
+
+  while (head <= tail && shardsChecked < maxShards) {
+    const items = await getQueueShard(env, queueName, head);
+    shardsChecked++;
+    if (items.length === 0) {
+      head++;
+      metaDirty = true;
+      continue;
+    }
+    for (const id of items) {
+      entries.push({ id, shard: head });
+    }
+    head++;
+  }
+
+  if (metaDirty) {
+    let newHead = meta.headShard || 0;
+    while (newHead <= tail) {
+      const check = await getQueueShard(env, queueName, newHead);
+      if (check.length > 0) break;
+      newHead++;
+    }
+    if (newHead > tail) {
+      meta.headShard = tail;
+      meta.hasPending = false;
+      meta.count = 0;
+    } else {
+      meta.headShard = newHead;
+    }
+    await saveQueueMeta(env, queueName, meta);
+  }
+
+  return { entries, meta };
+}
+
+async function listShardQueuePage(env, queueName, requestedPage = 0, pageSize = CONFIG.PAGE_SIZE) {
+  const meta = await getQueueMeta(env, queueName);
+  if (!meta || !meta.hasPending) {
+    return { ids: [], page: 0, hasPrev: false, hasNext: false, count: 0 };
+  }
+
+  const page = Number.isInteger(requestedPage) && requestedPage >= 0 ? requestedPage : 0;
+  const skip = page * pageSize;
+  const collected = [];
+  let skipped = 0;
+  let hasNext = false;
+
+  const startShard = meta.headShard || 0;
+  const endShard = meta.tailShard || 0;
+  for (let s = startShard; s <= endShard; s++) {
+    const items = await getQueueShard(env, queueName, s);
+    for (const id of items) {
+      if (skipped < skip) {
+        skipped++;
+        continue;
+      }
+      if (collected.length < pageSize) {
+        collected.push(id);
+      } else {
+        hasNext = true;
+        break;
+      }
+    }
+    if (hasNext) break;
+  }
+
+  return {
+    ids: collected,
+    page,
+    hasPrev: page > 0,
+    hasNext,
+    count: meta.count || collected.length
+  };
+}
+
+// ═══════════════════════════════════════════════════════════════
 // Admin Management
 // ═══════════════════════════════════════════════════════════════
 async function getAdmin(env, chatId) {
@@ -174,7 +694,7 @@ async function getAdmin(env, chatId) {
 }
 
 async function saveAdmin(env, chatId, admin) {
-  await env.YOUTUBE_BALE_DB.put(KV_KEYS.ADMIN(chatId), JSON.stringify(admin));
+  await kvPutSafe(env, KV_KEYS.ADMIN(chatId), JSON.stringify(admin));
 }
 
 async function deleteAdmin(env, chatId) {
@@ -183,31 +703,41 @@ async function deleteAdmin(env, chatId) {
 }
 
 async function listAdmins(env) {
-  const admins = [];
-  let cursor = null;
-  
-  do {
-    const list = await env.YOUTUBE_BALE_DB.list({ prefix: 'admin:', cursor, limit: 100 });
-    for (const key of list.keys) {
-      const raw = await env.YOUTUBE_BALE_DB.get(key.name);
-      if (raw) admins.push(JSON.parse(raw));
-    }
-    cursor = list.cursor;
-  } while (cursor);
-  
-  return admins;
+  return await listAllByPrefix(env, 'admin:');
+}
+
+async function listAdminsPage(env, cursor = null, limit = CONFIG.PAGE_SIZE) {
+  const page = await kvListPage(env, 'admin:', cursor, limit);
+  const items = [];
+  for (const key of page.keys) {
+    const raw = await env.YOUTUBE_BALE_DB.get(key.name);
+    if (raw) items.push(JSON.parse(raw));
+  }
+  return { items, cursor: page.cursor, list_complete: page.list_complete };
 }
 
 // ═══════════════════════════════════════════════════════════════
 // Session Management
 // ═══════════════════════════════════════════════════════════════
+function isSessionValid(session, now = Date.now()) {
+  if (!session || typeof session !== 'object') return false;
+  if (typeof session.loginAt !== 'number' || !Number.isFinite(session.loginAt)) return false;
+  return (now - session.loginAt) < (CONFIG.ADMIN_SESSION_TTL * 1000);
+}
+
 async function getAdminSession(env, chatId) {
   const raw = await env.YOUTUBE_BALE_DB.get(KV_KEYS.ADMIN_SESSION(chatId));
-  return raw ? JSON.parse(raw) : null;
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return isSessionValid(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 async function setAdminSession(env, chatId) {
-  await env.YOUTUBE_BALE_DB.put(KV_KEYS.ADMIN_SESSION(chatId), JSON.stringify({
+  await kvPutSafe(env, KV_KEYS.ADMIN_SESSION(chatId), JSON.stringify({
     loginAt: Date.now()
   }), { expirationTtl: CONFIG.ADMIN_SESSION_TTL });
 }
@@ -222,7 +752,7 @@ async function getAdminRequest(env, chatId) {
 }
 
 async function saveAdminRequest(env, chatId, request) {
-  await env.YOUTUBE_BALE_DB.put(KV_KEYS.ADMIN_REQUEST(chatId), JSON.stringify(request));
+  await kvPutSafe(env, KV_KEYS.ADMIN_REQUEST(chatId), JSON.stringify(request));
 }
 
 async function deleteAdminRequest(env, chatId) {
@@ -230,19 +760,17 @@ async function deleteAdminRequest(env, chatId) {
 }
 
 async function listAdminRequests(env) {
-  const requests = [];
-  let cursor = null;
-  
-  do {
-    const list = await env.YOUTUBE_BALE_DB.list({ prefix: 'admin_request:', cursor, limit: 100 });
-    for (const key of list.keys) {
-      const raw = await env.YOUTUBE_BALE_DB.get(key.name);
-      if (raw) requests.push(JSON.parse(raw));
-    }
-    cursor = list.cursor;
-  } while (cursor);
-  
-  return requests;
+  return await listAllByPrefix(env, 'admin_request:');
+}
+
+async function listAdminRequestsPage(env, cursor = null, limit = CONFIG.PAGE_SIZE) {
+  const page = await kvListPage(env, 'admin_request:', cursor, limit);
+  const items = [];
+  for (const key of page.keys) {
+    const raw = await env.YOUTUBE_BALE_DB.get(key.name);
+    if (raw) items.push(JSON.parse(raw));
+  }
+  return { items, cursor: page.cursor, list_complete: page.list_complete };
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -254,7 +782,7 @@ async function getFriend(env, chatId) {
 }
 
 async function saveFriend(env, chatId, friend) {
-  await env.YOUTUBE_BALE_DB.put(KV_KEYS.FRIEND(chatId), JSON.stringify(friend));
+  await kvPutSafe(env, KV_KEYS.FRIEND(chatId), JSON.stringify(friend));
 }
 
 async function deleteFriend(env, chatId) {
@@ -262,23 +790,21 @@ async function deleteFriend(env, chatId) {
 }
 
 async function listFriends(env) {
-  const friends = [];
-  let cursor = null;
-  
-  do {
-    const list = await env.YOUTUBE_BALE_DB.list({ prefix: 'friend:', cursor, limit: 100 });
-    for (const key of list.keys) {
-      const raw = await env.YOUTUBE_BALE_DB.get(key.name);
-      if (raw) friends.push(JSON.parse(raw));
-    }
-    cursor = list.cursor;
-  } while (cursor);
-  
-  return friends;
+  return await listAllByPrefix(env, 'friend:');
+}
+
+async function listFriendsPage(env, cursor = null, limit = CONFIG.PAGE_SIZE) {
+  const page = await kvListPage(env, 'friend:', cursor, limit);
+  const items = [];
+  for (const key of page.keys) {
+    const raw = await env.YOUTUBE_BALE_DB.get(key.name);
+    if (raw) items.push(JSON.parse(raw));
+  }
+  return { items, cursor: page.cursor, list_complete: page.list_complete };
 }
 
 // ═══════════════════════════════════════════════════════════════
-// YouTube Channel Management
+// YouTube Channel Management (KV-native prefix index, no unbounded array)
 // ═══════════════════════════════════════════════════════════════
 async function getYTChannel(env, ytId) {
   const raw = await env.YOUTUBE_BALE_DB.get(KV_KEYS.YT_CHANNEL(ytId));
@@ -286,32 +812,31 @@ async function getYTChannel(env, ytId) {
 }
 
 async function saveYTChannel(env, ytId, channel) {
-  await env.YOUTUBE_BALE_DB.put(KV_KEYS.YT_CHANNEL(ytId), JSON.stringify(channel));
+  await kvPutSafe(env, KV_KEYS.YT_CHANNEL(ytId), JSON.stringify(channel));
 }
 
 async function deleteYTChannel(env, ytId) {
   await env.YOUTUBE_BALE_DB.delete(KV_KEYS.YT_CHANNEL(ytId));
-  
-  const listRaw = await env.YOUTUBE_BALE_DB.get(KV_KEYS.YT_CHANNELS_LIST);
-  if (listRaw) {
-    const list = JSON.parse(listRaw);
-    const newList = list.filter(id => id !== ytId);
-    await env.YOUTUBE_BALE_DB.put(KV_KEYS.YT_CHANNELS_LIST, JSON.stringify(newList));
-  }
 }
 
 async function addYTChannelToList(env, ytId) {
-  const listRaw = await env.YOUTUBE_BALE_DB.get(KV_KEYS.YT_CHANNELS_LIST);
-  const list = listRaw ? JSON.parse(listRaw) : [];
-  if (!list.includes(ytId)) {
-    list.push(ytId);
-    await env.YOUTUBE_BALE_DB.put(KV_KEYS.YT_CHANNELS_LIST, JSON.stringify(list));
-  }
+  // Kept as no-op compatibility helper; channels are indexed directly via yt_channel: prefix.
+  return true;
 }
 
 async function getYTChannelsList(env) {
-  const raw = await env.YOUTUBE_BALE_DB.get(KV_KEYS.YT_CHANNELS_LIST);
-  return raw ? JSON.parse(raw) : [];
+  const channels = await listAllByPrefix(env, 'yt_channel:');
+  return channels.map(ch => ch.yt_id).filter(Boolean);
+}
+
+async function listYTChannelsPage(env, cursor = null, limit = CONFIG.PAGE_SIZE) {
+  const page = await kvListPage(env, 'yt_channel:', cursor, limit);
+  const items = [];
+  for (const key of page.keys) {
+    const raw = await env.YOUTUBE_BALE_DB.get(key.name);
+    if (raw) items.push(JSON.parse(raw));
+  }
+  return { items, cursor: page.cursor, list_complete: page.list_complete };
 }
 
 async function getYTChannelBatch(env, ytIds) {
@@ -324,42 +849,117 @@ async function getYTChannelBatch(env, ytIds) {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// Delivery Job Management
+// Delivery Job Management (Sharded Index + Legacy Migration Support)
 // ═══════════════════════════════════════════════════════════════
+function normalizeDeliveryJob(job) {
+  if (!job || typeof job !== 'object') return null;
+  if (job.attempts === undefined) job.attempts = 0;
+  if (job.nextAttemptAt === undefined) job.nextAttemptAt = 0;
+  if (job.ownerNotified === undefined) job.ownerNotified = false;
+  if (job.sentCount === undefined) job.sentCount = 0;
+  if (job.skippedCount === undefined) job.skippedCount = 0;
+  if (job.permanentFailedCount === undefined) job.permanentFailedCount = 0;
+  if (job.lastError === undefined) job.lastError = null;
+  if (job.status === undefined) job.status = 'pending';
+
+  if (job.mode === 'friends') {
+    if (job.pageKeys === undefined) {
+      job.pageKeys = null;
+      job.pageIndex = 0;
+      job.kvCursor = job.cursor ?? null;
+      job.pageCursor = null;
+      job.pageListComplete = false;
+    } else {
+      if (!Array.isArray(job.pageKeys) && job.pageKeys !== null) job.pageKeys = null;
+      if (!Number.isInteger(job.pageIndex) || job.pageIndex < 0) job.pageIndex = 0;
+      if (job.kvCursor === undefined) job.kvCursor = null;
+      if (job.pageCursor === undefined) job.pageCursor = null;
+      job.pageListComplete = Boolean(job.pageListComplete);
+    }
+  } else if (job.mode === 'admins') {
+    if (Array.isArray(job.recipients)) {
+      // Legacy admins job compatibility
+      job.legacyRecipientsMode = true;
+      if (!Number.isInteger(job.cursor) || job.cursor < 0) job.cursor = 0;
+    } else {
+      job.legacyRecipientsMode = false;
+      if (!job.ownerPhase) job.ownerPhase = 'pending';
+      if (job.pageKeys === undefined) {
+        job.pageKeys = null;
+        job.pageIndex = 0;
+        job.kvCursor = null;
+        job.pageCursor = null;
+        job.pageListComplete = false;
+      } else {
+        if (!Array.isArray(job.pageKeys) && job.pageKeys !== null) job.pageKeys = null;
+        if (!Number.isInteger(job.pageIndex) || job.pageIndex < 0) job.pageIndex = 0;
+        if (job.kvCursor === undefined) job.kvCursor = null;
+        if (job.pageCursor === undefined) job.pageCursor = null;
+        job.pageListComplete = Boolean(job.pageListComplete);
+      }
+    }
+  }
+
+  return job;
+}
+
 async function getDeliveryJob(env, jobId) {
   const raw = await env.YOUTUBE_BALE_DB.get(KV_KEYS.DELIVERY_JOB(jobId));
-  return raw ? JSON.parse(raw) : null;
+  return raw ? normalizeDeliveryJob(JSON.parse(raw)) : null;
 }
 
 async function saveDeliveryJob(env, jobId, job) {
-  await env.YOUTUBE_BALE_DB.put(KV_KEYS.DELIVERY_JOB(jobId), JSON.stringify(job));
+  await kvPutSafe(env, KV_KEYS.DELIVERY_JOB(jobId), JSON.stringify(job));
 }
 
 async function deleteDeliveryJob(env, jobId) {
   await env.YOUTUBE_BALE_DB.delete(KV_KEYS.DELIVERY_JOB(jobId));
 }
 
-async function getDeliveryJobsList(env) {
+async function getLegacyDeliveryJobsList(env) {
   const raw = await env.YOUTUBE_BALE_DB.get(KV_KEYS.DELIVERY_JOBS_LIST);
-  return raw ? JSON.parse(raw) : [];
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function syncLegacyDeliveryJobsIfNeeded(env) {
+  const meta = await getQueueMeta(env, QUEUE_NAMES.DELIVERY);
+  if (meta) return;
+
+  const legacyList = await getLegacyDeliveryJobsList(env);
+  if (legacyList.length > 0) {
+    for (const jobId of legacyList) {
+      await enqueueToShardQueue(env, QUEUE_NAMES.DELIVERY, jobId);
+    }
+    await env.YOUTUBE_BALE_DB.delete(KV_KEYS.DELIVERY_JOBS_LIST);
+  } else {
+    await saveQueueMeta(env, QUEUE_NAMES.DELIVERY, {
+      hasPending: false,
+      headShard: 0,
+      tailShard: 0,
+      count: 0,
+      shardSize: CONFIG.SHARD_SIZE
+    });
+  }
 }
 
 async function addDeliveryJobToList(env, jobId) {
-  const listRaw = await env.YOUTUBE_BALE_DB.get(KV_KEYS.DELIVERY_JOBS_LIST);
-  const list = listRaw ? JSON.parse(listRaw) : [];
-  if (!list.includes(jobId)) {
-    list.push(jobId);
-    await env.YOUTUBE_BALE_DB.put(KV_KEYS.DELIVERY_JOBS_LIST, JSON.stringify(list));
-  }
+  await syncLegacyDeliveryJobsIfNeeded(env);
+  await enqueueToShardQueue(env, QUEUE_NAMES.DELIVERY, jobId);
 }
 
-async function removeDeliveryJobFromList(env, jobId) {
-  const listRaw = await env.YOUTUBE_BALE_DB.get(KV_KEYS.DELIVERY_JOBS_LIST);
-  if (listRaw) {
-    const list = JSON.parse(listRaw);
-    const newList = list.filter(id => id !== jobId);
-    await env.YOUTUBE_BALE_DB.put(KV_KEYS.DELIVERY_JOBS_LIST, JSON.stringify(newList));
-  }
+async function removeDeliveryJobFromList(env, jobId, knownShard = null) {
+  await removeFromShardQueue(env, QUEUE_NAMES.DELIVERY, jobId, knownShard);
+}
+
+async function moveJobToFailedQueue(env, job, knownShard = null) {
+  await enqueueToShardQueue(env, QUEUE_NAMES.FAILED, job.id);
+  await removeDeliveryJobFromList(env, job.id, knownShard);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -433,7 +1033,7 @@ async function routeMessage(env, chatId, chatType, text, document, message) {
   const auth = await checkAuth(env, chatId);
   const isPrivate = chatType === 'private';
   
-  const userSession = await getUserSession(env, chatId);
+  const userSession = isPrivate ? await getUserSession(env, chatId) : null;
   if (userSession) {
     if (userSession.action === 'waiting_channels') {
       if (!await requireActiveAdmin(env, chatId)) {
@@ -480,7 +1080,7 @@ async function routeMessage(env, chatId, chatType, text, document, message) {
   }
   
   if (isPrivate && !text.startsWith('/') && auth.role === 'user') {
-    if (text === env.ADMIN_PASS) {
+    if (safeSecretEqual(text, env.ADMIN_PASS)) {
       await handlePasswordEntry(env, chatId);
       return;
     }
@@ -496,7 +1096,7 @@ async function routeMessage(env, chatId, chatType, text, document, message) {
     return;
   }
   
-  if (auth.hasSession) {
+  if (isPrivate && auth.hasSession) {
     if (text === '📊 داشبورد') {
       await showDashboard(env, chatId);
       return;
@@ -781,7 +1381,7 @@ async function handleLogin(env, chatId, auth) {
 }
 
 async function handleLoginPassword(env, chatId, text, auth) {
-  if (text !== env.ADMIN_PASS) {
+  if (!safeSecretEqual(text, env.ADMIN_PASS)) {
     await sendToBale(env.BALE_TOKEN, chatId, '❌ رمز اشتباه است.');
     return;
   }
@@ -841,22 +1441,11 @@ async function showAdminPanel(env, chatId) {
 async function showDashboard(env, chatId, messageId = null) {
   const config = await getConfig(env);
   const owner = await getOwner(env);
-  const admins = await listAdmins(env);
-  const friends = await listFriends(env);
-  const channelIds = await getYTChannelsList(env);
-  const jobsList = await getDeliveryJobsList(env);
-  
-  let activeSessions = 0;
-  if (owner) {
-    const ownerSession = await getAdminSession(env, owner.chatId);
-    if (ownerSession) activeSessions++;
-  }
-  for (const admin of admins) {
-    if (admin.status === 'active') {
-      const session = await getAdminSession(env, admin.chatId);
-      if (session) activeSessions++;
-    }
-  }
+  await syncLegacyDeliveryJobsIfNeeded(env);
+  const deliveryMeta = await getQueueMeta(env, QUEUE_NAMES.DELIVERY);
+  const failedMeta = await getQueueMeta(env, QUEUE_NAMES.FAILED);
+  const bulkMeta = await getQueueMeta(env, QUEUE_NAMES.BULK_ADD);
+  const restoreMeta = await getQueueMeta(env, QUEUE_NAMES.RESTORE);
   
   const planNames = {
     'channel': '📢 کانال بله',
@@ -869,27 +1458,37 @@ async function showDashboard(env, chatId, messageId = null) {
     '━━━━━━━━━━━━━━━━━━━━\n\n' +
     `🎯 پلن فعال: *${planNames[config.plan] || 'نامشخص'}*\n` +
     `🔔 اعلان‌ها: ${config.notificationsEnabled ? '✅ روشن' : '❌ خاموش'}\n` +
-    `📺 کانال‌های یوتیوب: *${channelIds.length}*\n` +
-    `👔 مدیران: *${admins.length}* (Owner: ${owner ? '✅' : '❌'})\n` +
-    `🟢 مدیران واردشده: *${activeSessions}*\n` +
-    `👥 مشترکان فعال: *${friends.filter(f => f.active).length}*\n`;
+    `👑 وضعیت Owner: ${owner ? '✅ ثبت‌شده' : '❌ ثبت‌نشده'}\n` +
+    `📄 فهرست کانال‌ها، مدیران و مشترکان به‌صورت صفحه‌ای (۱۰تایی) قابل مشاهده است.\n`;
   
   if (config.plan === 'channel' && config.channelDestination) {
-    text += `📢 مقصد کانال: \`${config.channelDestination}\`\n`;
+    text += `📢 مقصد کانال: \`${escapeMarkdown(config.channelDestination)}\`\n`;
   }
   
-  if (jobsList.length > 0) {
-    text += `\n⏳ صف اعلان‌ها: *${jobsList.length}* کار معوق\n`;
+  if (deliveryMeta && deliveryMeta.hasPending && deliveryMeta.count > 0) {
+    text += `\n⏳ صف اعلان‌ها: *${deliveryMeta.count}* کار معوق\n`;
+  }
+  if (failedMeta && failedMeta.hasPending && failedMeta.count > 0) {
+    text += `⚠️ اعلان‌های ناموفق: *${failedMeta.count}* کار\n`;
+  }
+  if (bulkMeta && bulkMeta.hasPending && bulkMeta.count > 0) {
+    text += `📥 افزودن گروهی در حال انجام: *${bulkMeta.count}* کار\n`;
+  }
+  if (restoreMeta && restoreMeta.hasPending && restoreMeta.count > 0) {
+    text += `📦 بازیابی بکاپ در حال انجام: *${restoreMeta.count}* کار\n`;
   }
   
-  const keyboard = {
-    inline_keyboard: [
-      [
-        { text: '🔄 بروزرسانی', callback_data: 'dashboard:refresh' },
-        { text: '📊 وضعیت سلامت', callback_data: 'menu:status' }
-      ]
+  const buttons = [
+    [
+      { text: '🔄 بروزرسانی', callback_data: 'dashboard:refresh' },
+      { text: '📊 وضعیت سلامت', callback_data: 'menu:status' }
     ]
-  };
+  ];
+  if (failedMeta && failedMeta.hasPending && failedMeta.count > 0) {
+    buttons.push([{ text: `⚠️ کارهای ناموفق (${failedMeta.count})`, callback_data: 'menu:failed_jobs' }]);
+  }
+  
+  const keyboard = { inline_keyboard: buttons };
   
   if (messageId) {
     await editMessage(env.BALE_TOKEN, chatId, messageId, text, keyboard);
@@ -1027,7 +1626,7 @@ async function handleChannelDestination(env, chatId, text) {
       await saveConfig(env, config);
       await clearUserSession(env, chatId);
       await sendToBale(env.BALE_TOKEN, chatId, 
-        `✅ مقصد تنظیم شد:\n\`${chatInfo.title}\`\n\n` +
+        `✅ مقصد تنظیم شد:\n\`${escapeMarkdown(chatInfo.title || String(chatInfo.id))}\`\n\n` +
         `پلن به *کانال بله* تغییر کرد.`
       );
       await showPlanMenu(env, chatId);
@@ -1041,7 +1640,7 @@ async function handleChannelDestination(env, chatId, text) {
         await saveConfig(env, config);
         await clearUserSession(env, chatId);
         await sendToBale(env.BALE_TOKEN, chatId, 
-          `✅ مقصد تنظیم شد:\n\`${chatInfo.title}\`\n\n` +
+          `✅ مقصد تنظیم شد:\n\`${escapeMarkdown(chatInfo.title || String(chatInfo.id))}\`\n\n` +
           `پلن به *کانال بله* تغییر کرد.`
         );
         await showPlanMenu(env, chatId);
@@ -1061,62 +1660,54 @@ async function handleChannelDestination(env, chatId, text) {
     );
     
   } catch (e) {
-    console.error('[CHANNEL_DEST_ERROR]', e);
-    await sendToBale(env.BALE_TOKEN, chatId, `❌ خطا در بررسی مقصد:\n${e.message}`);
+    console.error('[CHANNEL_DEST_ERROR]', sanitizeError(e, env));
+    await sendToBale(env.BALE_TOKEN, chatId, `❌ خطا در بررسی مقصد:\n${escapeMarkdown(sanitizeError(e, env))}`);
   }
 }
 
 // ═══════════════════════════════════════════════════════════════
-// Admin Management
+// Admin Management (True KV Cursor Pagination)
 // ═══════════════════════════════════════════════════════════════
 async function showAdminsMenu(env, chatId, page = 0, messageId = null) {
-  const isOwner = await requireOwnerAccount(env, chatId);
+  const isOwner = await requireOwner(env, chatId);
   if (!isOwner) {
-    await sendToBale(env.BALE_TOKEN, chatId, '❌ فقط Owner می‌تواند مدیران را مدیریت کند.');
+    await sendToBale(env.BALE_TOKEN, chatId, '❌ فقط Owner دارای نشست معتبر می‌تواند مدیران را مدیریت کند.');
     return;
   }
   
   const owner = await getOwner(env);
-  const admins = await listAdmins(env);
-  const requests = await listAdminRequests(env);
-  
-  const pageSize = CONFIG.PAGE_SIZE;
-  const totalPages = Math.ceil(admins.length / pageSize);
-  const currentPage = Math.min(page, Math.max(0, totalPages - 1));
-  const startIdx = currentPage * pageSize;
-  const pageAdmins = admins.slice(startIdx, startIdx + pageSize);
+  const pageData = await loadPaginatedRecords(env, chatId, 'admins', 'admin:', page, CONFIG.PAGE_SIZE);
+  const pageAdmins = pageData.items;
   
   let text = 
     '👔 *مدیریت مدیران*\n' +
     '━━━━━━━━━━━━━━━━━━━━\n\n';
   
-  text += `👑 *Owner:*\n\`${owner.chatId}\`\n\n`;
+  text += `👑 *Owner:*\n\`${owner ? escapeMarkdown(owner.chatId) : 'نامشخص'}\`\n\n`;
   
-  text += `📊 *آمار:*\n`;
-  text += `• کل مدیران: *${admins.length}*\n`;
-  text += `• درخواست‌های معلق: *${requests.length}*\n\n`;
+  if (pageData.restarted) {
+    text += 'ℹ️ نشانگر صفحه منقضی شده بود؛ صفحه اول نمایش داده شد.\n\n';
+  }
   
   if (pageAdmins.length > 0) {
-    text += `👥 *مدیران (صفحه ${currentPage + 1} از ${totalPages}):*\n\n`;
+    text += `👥 *مدیران (صفحه ${pageData.page + 1}${pageData.hasNext ? ' — صفحات بیشتر موجود است' : ' — پایان فهرست'}):*\n\n`;
     
     for (const admin of pageAdmins) {
       const session = await getAdminSession(env, admin.chatId);
       const sessionStatus = session ? '🟢 واردشده' : '⚪ خارج‌شده';
-      const date = new Date(admin.createdAt).toLocaleDateString('fa-IR');
+      const date = admin.createdAt ? new Date(admin.createdAt).toLocaleDateString('fa-IR') : 'نامشخص';
       
-      text += `🆔 \`${admin.chatId}\`\n`;
+      text += `🆔 \`${escapeMarkdown(admin.chatId)}\`\n`;
       text += `   وضعیت: ${sessionStatus}\n`;
       text += `   تاریخ: ${date}\n\n`;
     }
   } else {
-    text += '📭 هیچ مدیری ثبت نشده است.\n\n';
+    text += '📭 هیچ مدیری در این صفحه ثبت نشده است.\n\n';
   }
   
-  const buttons = [];
-  
-  if (requests.length > 0) {
-    buttons.push([{ text: `⏳ درخواست‌های معلق (${requests.length})`, callback_data: 'admin:requests' }]);
-  }
+  const buttons = [
+    [{ text: '⏳ درخواست‌های معلق', callback_data: 'admin:requests' }]
+  ];
   
   for (const admin of pageAdmins) {
     buttons.push([
@@ -1125,11 +1716,11 @@ async function showAdminsMenu(env, chatId, page = 0, messageId = null) {
   }
   
   const navButtons = [];
-  if (currentPage > 0) {
-    navButtons.push({ text: '◀️ قبلی', callback_data: `admin:list:${currentPage - 1}` });
+  if (pageData.hasPrev) {
+    navButtons.push({ text: '◀️ قبلی', callback_data: `admin:list:${pageData.page - 1}` });
   }
-  if (currentPage < totalPages - 1) {
-    navButtons.push({ text: 'بعدی ▶️', callback_data: `admin:list:${currentPage + 1}` });
+  if (pageData.hasNext) {
+    navButtons.push({ text: 'بعدی ▶️', callback_data: `admin:list:${pageData.page + 1}` });
   }
   if (navButtons.length > 0) {
     buttons.push(navButtons);
@@ -1147,31 +1738,31 @@ async function showAdminsMenu(env, chatId, page = 0, messageId = null) {
 }
 
 async function showAdminRequests(env, chatId, page = 0, messageId = null) {
-  const isOwner = await requireOwnerAccount(env, chatId);
+  const isOwner = await requireOwner(env, chatId);
   if (!isOwner) {
-    await sendToBale(env.BALE_TOKEN, chatId, '❌ فقط Owner');
+    await sendToBale(env.BALE_TOKEN, chatId, '❌ فقط Owner دارای نشست معتبر');
     return;
   }
   
-  const requests = await listAdminRequests(env);
-  const pageSize = CONFIG.PAGE_SIZE;
-  const totalPages = Math.ceil(requests.length / pageSize);
-  const currentPage = Math.min(page, Math.max(0, totalPages - 1));
-  const startIdx = currentPage * pageSize;
-  const pageRequests = requests.slice(startIdx, startIdx + pageSize);
+  const pageData = await loadPaginatedRecords(env, chatId, 'admin_requests', 'admin_request:', page, CONFIG.PAGE_SIZE);
+  const pageRequests = pageData.items;
   
   let text = 
     '⏳ *درخواست‌های مدیریتی*\n' +
     '━━━━━━━━━━━━━━━━━━━━\n\n';
   
+  if (pageData.restarted) {
+    text += 'ℹ️ نشانگر صفحه منقضی شده بود؛ صفحه اول نمایش داده شد.\n\n';
+  }
+  
   if (pageRequests.length === 0) {
     text += '📭 هیچ درخواست معلق وجود ندارد.\n';
   } else {
-    text += `📊 صفحه ${currentPage + 1} از ${totalPages}\n\n`;
+    text += `📄 صفحه ${pageData.page + 1}${pageData.hasNext ? ' (صفحات بیشتر موجود است)' : ' (پایان فهرست)'}\n\n`;
     
     for (const req of pageRequests) {
-      const date = new Date(req.requestedAt).toLocaleString('fa-IR');
-      text += `🆔 \`${req.chatId}\`\n`;
+      const date = req.requestedAt ? new Date(req.requestedAt).toLocaleString('fa-IR') : 'نامشخص';
+      text += `🆔 \`${escapeMarkdown(req.chatId)}\`\n`;
       text += `   تاریخ: ${date}\n\n`;
     }
   }
@@ -1186,11 +1777,11 @@ async function showAdminRequests(env, chatId, page = 0, messageId = null) {
   }
   
   const navButtons = [];
-  if (currentPage > 0) {
-    navButtons.push({ text: '◀️ قبلی', callback_data: `admin:requests:${currentPage - 1}` });
+  if (pageData.hasPrev) {
+    navButtons.push({ text: '◀️ قبلی', callback_data: `admin:requests:${pageData.page - 1}` });
   }
-  if (currentPage < totalPages - 1) {
-    navButtons.push({ text: 'بعدی ▶️', callback_data: `admin:requests:${currentPage + 1}` });
+  if (pageData.hasNext) {
+    navButtons.push({ text: 'بعدی ▶️', callback_data: `admin:requests:${pageData.page + 1}` });
   }
   if (navButtons.length > 0) {
     buttons.push(navButtons);
@@ -1207,46 +1798,64 @@ async function showAdminRequests(env, chatId, page = 0, messageId = null) {
   }
 }
 
-async function handleAdminAction(env, chatId, action, targetId, messageId) {
-  const isOwner = await requireOwnerAccount(env, chatId);
+async function handleAdminAction(env, chatId, callbackId, action, targetId, messageId) {
+  const isOwner = await requireOwner(env, chatId);
   if (!isOwner) {
-    await answerCallbackQuery(env.BALE_TOKEN, chatId, '❌ فقط Owner');
+    await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ فقط Owner دارای نشست معتبر');
+    return;
+  }
+  
+  if (!targetId || !CHAT_ID_RE.test(String(targetId))) {
+    await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ شناسه نامعتبر');
     return;
   }
   
   if (action === 'approve') {
     const request = await getAdminRequest(env, targetId);
     if (!request) {
-      await answerCallbackQuery(env.BALE_TOKEN, chatId, '❌ درخواست یافت نشد');
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ درخواست یافت نشد');
       return;
     }
     
     await saveAdmin(env, targetId, {
-      chatId: targetId,
+      chatId: String(targetId),
       status: 'active',
       createdAt: Date.now()
     });
     await deleteAdminRequest(env, targetId);
     
-    await sendToBale(env.BALE_TOKEN, targetId, 
-      '✅ درخواست شما تأیید شد.\n' +
-      'شما اکنون مدیر هستید.\n' +
-      'برای ورود، /login را بزنید و رمز عبور را وارد کنید.'
-    );
-    await answerCallbackQuery(env.BALE_TOKEN, chatId, '✅ تأیید شد');
+    try {
+      await sendToBale(env.BALE_TOKEN, targetId, 
+        '✅ درخواست شما تأیید شد.\n' +
+        'شما اکنون مدیر هستید.\n' +
+        'برای ورود، /login را بزنید و رمز عبور را وارد کنید.'
+      );
+    } catch (notifyErr) {
+      console.error('[ADMIN_APPROVE_NOTIFY_ERROR]', sanitizeError(notifyErr, env));
+    }
     await showAdminRequests(env, chatId, 0, messageId);
+    await safeAnswerCallback(env.BALE_TOKEN, callbackId, '✅ تأیید شد');
     
   } else if (action === 'reject') {
+    const request = await getAdminRequest(env, targetId);
+    if (!request) {
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ درخواست یافت نشد');
+      return;
+    }
     await deleteAdminRequest(env, targetId);
-    await sendToBale(env.BALE_TOKEN, targetId, '❌ درخواست شما رد شد.');
-    await answerCallbackQuery(env.BALE_TOKEN, chatId, '❌ رد شد');
+    try {
+      await sendToBale(env.BALE_TOKEN, targetId, '❌ درخواست شما رد شد.');
+    } catch (notifyErr) {
+      console.error('[ADMIN_REJECT_NOTIFY_ERROR]', sanitizeError(notifyErr, env));
+    }
     await showAdminRequests(env, chatId, 0, messageId);
+    await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ رد شد');
     
   } else if (action === 'confirm_remove') {
     const text = 
       '⚠️ *تأیید حذف مدیر*\n' +
       '━━━━━━━━━━━━━━━━━━━━\n\n' +
-      `آیا از حذف مدیر \`${targetId}\` مطمئن هستید؟\n\n` +
+      `آیا از حذف مدیر \`${escapeMarkdown(targetId)}\` مطمئن هستید؟\n\n` +
       'این عمل قابل بازگشت نیست.';
     
     const keyboard = {
@@ -1263,64 +1872,65 @@ async function handleAdminAction(env, chatId, action, targetId, messageId) {
     } else {
       await sendToBale(env.BALE_TOKEN, chatId, text, keyboard);
     }
-    await answerCallbackQuery(env.BALE_TOKEN, chatId);
+    await safeAnswerCallback(env.BALE_TOKEN, callbackId);
     
   } else if (action === 'remove') {
     const admin = await getAdmin(env, targetId);
     if (!admin) {
-      await answerCallbackQuery(env.BALE_TOKEN, chatId, '❌ مدیر یافت نشد');
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ مدیر یافت نشد');
       return;
     }
     
     await deleteAdmin(env, targetId);
-    await sendToBale(env.BALE_TOKEN, targetId, '❌ دسترسی مدیریتی شما حذف شد.');
-    await answerCallbackQuery(env.BALE_TOKEN, chatId, '🗑 حذف شد');
+    try {
+      await sendToBale(env.BALE_TOKEN, targetId, '❌ دسترسی مدیریتی شما حذف شد.');
+    } catch (notifyErr) {
+      console.error('[ADMIN_REMOVE_NOTIFY_ERROR]', sanitizeError(notifyErr, env));
+    }
     await showAdminsMenu(env, chatId, 0, messageId);
+    await safeAnswerCallback(env.BALE_TOKEN, callbackId, '🗑 حذف شد');
+  } else {
+    await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ عملیات نامعتبر');
   }
 }
 
 // ═══════════════════════════════════════════════════════════════
-// Friends Management
+// Friends Management (True KV Cursor Pagination)
 // ═══════════════════════════════════════════════════════════════
 async function showFriendsMenu(env, chatId, page = 0, messageId = null) {
-  const friends = await listFriends(env);
-  const activeFriends = friends.filter(f => f.active);
-  
-  const pageSize = CONFIG.PAGE_SIZE;
-  const totalPages = Math.ceil(friends.length / pageSize);
-  const currentPage = Math.min(page, Math.max(0, totalPages - 1));
-  const startIdx = currentPage * pageSize;
-  const pageFriends = friends.slice(startIdx, startIdx + pageSize);
+  const pageData = await loadPaginatedRecords(env, chatId, 'friends', 'friend:', page, CONFIG.PAGE_SIZE);
+  const pageFriends = pageData.items;
   
   let text = 
     '👥 *مدیریت مشترکان*\n' +
-    '━━━━━━━━━━━━━━━━━━━━\n\n' +
-    `📊 *آمار:*\n` +
-    `• کل مشترکان: *${friends.length}*\n` +
-    `• مشترکان فعال: *${activeFriends.length}*\n\n`;
+    '━━━━━━━━━━━━━━━━━━━━\n\n';
+  
+  if (pageData.restarted) {
+    text += 'ℹ️ نشانگر صفحه منقضی شده بود؛ صفحه اول نمایش داده شد.\n\n';
+  }
   
   if (pageFriends.length > 0) {
-    text += `👥 *مشترکان (صفحه ${currentPage + 1} از ${totalPages}):*\n\n`;
+    text += `📄 صفحه ${pageData.page + 1}${pageData.hasNext ? ' (صفحات بیشتر موجود است)' : ' (پایان فهرست)'}\n\n`;
     
     for (const friend of pageFriends) {
       const status = friend.active ? '✅ فعال' : '❌ غیرفعال';
-      const date = new Date(friend.subscribedAt).toLocaleDateString('fa-IR');
-      text += `🆔 \`${friend.chatId}\`\n`;
+      const date = friend.subscribedAt ? new Date(friend.subscribedAt).toLocaleDateString('fa-IR') : 'نامشخص';
+      text += `🆔 \`${escapeMarkdown(friend.chatId)}\`\n`;
       text += `   وضعیت: ${status}\n`;
       text += `   تاریخ: ${date}\n\n`;
     }
   } else {
-    text += '📭 هیچ مشترکی ثبت نشده است.\n';
+    text += '📭 هیچ مشترکی در این صفحه ثبت نشده است.\n';
   }
   
   const buttons = [];
   const navButtons = [];
   
-  if (currentPage > 0) {
-    navButtons.push({ text: '◀️ قبلی', callback_data: `friends:list:${currentPage - 1}` });
+  if (pageData.hasPrev) {
+    navButtons.push({ text: '◀️ قبلی', callback_data: `friends:list:${pageData.page - 1}` });
   }
-  if (currentPage < totalPages - 1) {
-    navButtons.push({ text: 'بعدی ▶️', callback_data: `friends:list:${currentPage + 1}` });
+  if (pageData.hasNext) {
+    navButtons.push({ text: 'بعدی ▶️', callback_data: `friends:list:${pageData.page + 1}` });
   }
   if (navButtons.length > 0) {
     buttons.push(navButtons);
@@ -1338,12 +1948,13 @@ async function showFriendsMenu(env, chatId, page = 0, messageId = null) {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// YouTube Channel Management
+// YouTube Channel Management (True KV Cursor Pagination + Bulk Add)
 // ═══════════════════════════════════════════════════════════════
 async function showChannelsMenu(env, chatId, page = 0, messageId = null) {
-  const channelIds = await getYTChannelsList(env);
+  const pageData = await loadPaginatedRecords(env, chatId, 'channels', 'yt_channel:', page, CONFIG.PAGE_SIZE);
+  const channels = pageData.items;
   
-  if (channelIds.length === 0) {
+  if (channels.length === 0 && pageData.page === 0) {
     const text = '📭 لیست کانال‌ها خالی است.';
     const keyboard = {
       inline_keyboard: [
@@ -1360,40 +1971,38 @@ async function showChannelsMenu(env, chatId, page = 0, messageId = null) {
     return;
   }
   
-  const pageSize = CONFIG.PAGE_SIZE;
-  const totalPages = Math.ceil(channelIds.length / pageSize);
-  const currentPage = Math.min(page, Math.max(0, totalPages - 1));
-  const startIdx = currentPage * pageSize;
-  const pageIds = channelIds.slice(startIdx, startIdx + pageSize);
-  const channels = await getYTChannelBatch(env, pageIds);
-  
   let text = 
     '📺 *کانال‌های یوتیوب*\n' +
-    '━━━━━━━━━━━━━━━━━━━━\n\n' +
-    `📊 کل کانال‌ها: *${channelIds.length}*\n` +
-    `📄 صفحه ${currentPage + 1} از ${totalPages}\n\n`;
+    '━━━━━━━━━━━━━━━━━━━━\n\n';
+  
+  if (pageData.restarted) {
+    text += 'ℹ️ نشانگر صفحه منقضی شده بود؛ صفحه اول نمایش داده شد.\n\n';
+  }
+  
+  text += `📄 صفحه ${pageData.page + 1}${pageData.hasNext ? ' (صفحات بیشتر موجود است)' : ' (پایان فهرست)'}\n\n`;
   
   for (const ch of channels) {
-    text += `🎬 *${ch.name}*\n`;
-    text += `\`${ch.yt_id}\`\n\n`;
+    text += `🎬 *${escapeMarkdown(ch.name || 'نامشخص')}*\n`;
+    text += `\`${escapeMarkdown(ch.yt_id)}\`\n\n`;
   }
   
   const buttons = [];
   
   for (const ch of channels) {
+    const labelName = String(ch.name || ch.yt_id).substring(0, 20);
     buttons.push([
-      { text: `❌ حذف ${ch.name.substring(0, 20)}`, callback_data: `channel:confirm_del:${ch.yt_id}` }
+      { text: `❌ حذف ${labelName}`, callback_data: `channel:confirm_del:${ch.yt_id}` }
     ]);
   }
   
   buttons.push([{ text: '➕ افزودن کانال', callback_data: 'menu:add' }]);
   
   const navButtons = [];
-  if (currentPage > 0) {
-    navButtons.push({ text: '◀️ قبلی', callback_data: `channels:list:${currentPage - 1}` });
+  if (pageData.hasPrev) {
+    navButtons.push({ text: '◀️ قبلی', callback_data: `channels:list:${pageData.page - 1}` });
   }
-  if (currentPage < totalPages - 1) {
-    navButtons.push({ text: 'بعدی ▶️', callback_data: `channels:list:${currentPage + 1}` });
+  if (pageData.hasNext) {
+    navButtons.push({ text: 'بعدی ▶️', callback_data: `channels:list:${pageData.page + 1}` });
   }
   if (navButtons.length > 0) {
     buttons.push(navButtons);
@@ -1422,6 +2031,7 @@ async function handleAddMode(env, chatId) {
     '• `https://youtube.com/@ChannelName`\n' +
     '• `https://youtube.com/channel/UC...`\n' +
     '• `UC...` (Channel ID مستقیم)\n\n' +
+    'ℹ️ فهرست‌های بزرگ به‌صورت دسته‌ای و قابل ادامه پردازش می‌شوند.\n\n' +
     '⏳ منتظر ارسال شما هستم...';
   
   const keyboard = {
@@ -1433,75 +2043,324 @@ async function handleAddMode(env, chatId) {
   await sendToBale(env.BALE_TOKEN, chatId, text, keyboard);
 }
 
+async function getBulkAddJob(env, jobId) {
+  const raw = await env.YOUTUBE_BALE_DB.get(KV_KEYS.BULK_ADD_JOB(jobId));
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function saveBulkAddJob(env, job) {
+  job.updatedAt = Date.now();
+  await kvPutSafe(env, KV_KEYS.BULK_ADD_JOB(job.id), JSON.stringify(job));
+}
+
+function pushSampleBounded(arr, item, maxLen = 10) {
+  if (!Array.isArray(arr)) return [item];
+  if (arr.length < maxLen) arr.push(item);
+  return arr;
+}
+
+function buildBulkAddSummaryText(job) {
+  const statusLabel = job.status === 'completed'
+    ? '✅ تکمیل‌شده'
+    : (job.status === 'failed' ? '❌ ناموفق' : '⏳ در حال پردازش');
+  let text =
+    '📊 *وضعیت افزودن گروهی کانال‌ها*\n' +
+    '━━━━━━━━━━━━━━━━━━━━\n\n' +
+    `وضعیت: *${statusLabel}*\n` +
+    `پیشرفت: *${job.processedCount}* از *${job.totalInputs}*\n` +
+    `✅ موفق: *${job.successCount}*\n` +
+    `⚠️ تکراری: *${job.duplicateCount}*\n` +
+    `❌ ناموفق: *${job.errorCount}*\n`;
+
+  if (job.sampleSuccess && job.sampleSuccess.length > 0) {
+    text += '\nنمونه اضافه‌شده:\n' + job.sampleSuccess.map(s => `• ${escapeMarkdown(s)}`).join('\n') + '\n';
+  }
+  if (job.sampleErrors && job.sampleErrors.length > 0) {
+    text += '\nنمونه خطا:\n' + job.sampleErrors.map(s => `• ${escapeMarkdown(s)}`).join('\n') + '\n';
+  }
+  if (job.status === 'pending') {
+    text += '\nℹ️ باقی موارد به‌صورت خودکار در اجرای بعدی Cron پردازش می‌شوند.';
+  }
+  return text;
+}
+
+async function createBulkAddJob(env, chatId, inputs) {
+  const jobId = `ba_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const chunkSize = CONFIG.BULK_ADD_CHUNK_SIZE;
+  const totalChunks = Math.ceil(inputs.length / chunkSize);
+
+  for (let i = 0; i < totalChunks; i++) {
+    const chunk = inputs.slice(i * chunkSize, (i + 1) * chunkSize);
+    await kvPutSafe(env, KV_KEYS.BULK_ADD_CHUNK(jobId, i), JSON.stringify(chunk));
+  }
+
+  const job = {
+    id: jobId,
+    requestedBy: chatId,
+    status: 'pending',
+    totalInputs: inputs.length,
+    totalChunks,
+    chunkSize,
+    processedCount: 0,
+    chunkIndex: 0,
+    itemIndex: 0,
+    successCount: 0,
+    duplicateCount: 0,
+    errorCount: 0,
+    sampleSuccess: [],
+    sampleDuplicates: [],
+    sampleErrors: [],
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    completedAt: null,
+    lastError: null
+  };
+
+  await saveBulkAddJob(env, job);
+  await enqueueToShardQueue(env, QUEUE_NAMES.BULK_ADD, jobId);
+  return job;
+}
+
+async function processBulkAddJob(env, job, budget, maxItems = CONFIG.BULK_ADD_BATCH_SIZE) {
+  let processedNow = 0;
+
+  while (processedNow < maxItems && job.chunkIndex < job.totalChunks) {
+    if (budget && !budget.canAfford(2)) {
+      break;
+    }
+
+    const chunkKey = KV_KEYS.BULK_ADD_CHUNK(job.id, job.chunkIndex);
+    const chunkRaw = await env.YOUTUBE_BALE_DB.get(chunkKey);
+    if (!chunkRaw) {
+      job.chunkIndex++;
+      job.itemIndex = 0;
+      await saveBulkAddJob(env, job);
+      continue;
+    }
+
+    let chunk;
+    try {
+      chunk = JSON.parse(chunkRaw);
+      if (!Array.isArray(chunk)) throw new Error('Invalid chunk');
+    } catch (e) {
+      job.errorCount++;
+      job.lastError = sanitizeError(e, env);
+      job.chunkIndex++;
+      job.itemIndex = 0;
+      await env.YOUTUBE_BALE_DB.delete(chunkKey);
+      await saveBulkAddJob(env, job);
+      continue;
+    }
+
+    while (job.itemIndex < chunk.length && processedNow < maxItems) {
+      const input = String(chunk[job.itemIndex] || '').trim();
+      if (!input) {
+        job.itemIndex++;
+        job.processedCount++;
+        await saveBulkAddJob(env, job);
+        continue;
+      }
+
+      const needsResolveFetch = !YT_CHANNEL_ID_RE.test(input) && !/\/channel\/(UC[a-zA-Z0-9_-]{22})(?:[/?#]|$)/.test(input);
+      if (budget && !budget.canAfford(needsResolveFetch ? 2 : 1)) {
+        await saveBulkAddJob(env, job);
+        return job;
+      }
+
+      try {
+        const channelId = await resolveChannelId(input, budget);
+        if (!channelId) {
+          job.errorCount++;
+          job.sampleErrors = pushSampleBounded(job.sampleErrors, `${input}: یافت نشد`);
+          job.itemIndex++;
+          job.processedCount++;
+          processedNow++;
+          await saveBulkAddJob(env, job);
+          continue;
+        }
+
+        const existing = await getYTChannel(env, channelId);
+        if (existing) {
+          job.duplicateCount++;
+          job.sampleDuplicates = pushSampleBounded(job.sampleDuplicates, `${input}`);
+          job.itemIndex++;
+          job.processedCount++;
+          processedNow++;
+          await saveBulkAddJob(env, job);
+          continue;
+        }
+
+        let info = null;
+        try {
+          if (budget && !budget.canAfford(1)) {
+            await saveBulkAddJob(env, job);
+            return job;
+          }
+          info = await fetchChannelInfo(channelId, budget);
+        } catch (infoErr) {
+          if (infoErr && infoErr.isBudgetExhausted) {
+            await saveBulkAddJob(env, job);
+            return job;
+          }
+          info = null;
+        }
+
+        const initialEntries = info && Array.isArray(info.entries) ? info.entries : [];
+        const latestEntry = initialEntries.length > 0 ? initialEntries[initialEntries.length - 1] : null;
+        await saveYTChannel(env, channelId, {
+          yt_id: channelId,
+          name: (info && info.name) || 'نامشخص',
+          last_vid: latestEntry ? latestEntry.videoId : '',
+          lastPublishedTs: (latestEntry && latestEntry.publishedTs) ? latestEntry.publishedTs : Date.now(),
+          recentProcessedIds: initialEntries.slice(-CONFIG.RECENT_PROCESSED_IDS_LIMIT).map(e => e.videoId),
+          added_at: Date.now()
+        });
+
+        job.successCount++;
+        job.sampleSuccess = pushSampleBounded(job.sampleSuccess, `${input} → ${(info && info.name) || 'نامشخص'}`);
+        job.itemIndex++;
+        job.processedCount++;
+        processedNow++;
+        await saveBulkAddJob(env, job);
+      } catch (e) {
+        if (e && e.isBudgetExhausted) {
+          await saveBulkAddJob(env, job);
+          return job;
+        }
+        job.errorCount++;
+        job.lastError = sanitizeError(e, env);
+        job.sampleErrors = pushSampleBounded(job.sampleErrors, `${input}: ${job.lastError}`);
+        job.itemIndex++;
+        job.processedCount++;
+        processedNow++;
+        await saveBulkAddJob(env, job);
+      }
+    }
+
+    if (job.itemIndex >= chunk.length) {
+      await env.YOUTUBE_BALE_DB.delete(chunkKey);
+      job.chunkIndex++;
+      job.itemIndex = 0;
+      await saveBulkAddJob(env, job);
+    }
+  }
+
+  if (job.chunkIndex >= job.totalChunks) {
+    job.status = 'completed';
+    job.completedAt = Date.now();
+    await saveBulkAddJob(env, job);
+    await removeFromShardQueue(env, QUEUE_NAMES.BULK_ADD, job.id);
+  }
+
+  return job;
+}
+
+async function processPendingBulkAddJobs(env, budget) {
+  const { entries } = await getNextShardQueueEntries(env, QUEUE_NAMES.BULK_ADD, 1);
+  if (entries.length === 0) return;
+
+  for (const entry of entries) {
+    if (budget && !budget.canAfford(2)) break;
+    const job = await getBulkAddJob(env, entry.id);
+    if (!job) {
+      await removeFromShardQueue(env, QUEUE_NAMES.BULK_ADD, entry.id, entry.shard);
+      continue;
+    }
+    if (job.status === 'completed') {
+      await removeFromShardQueue(env, QUEUE_NAMES.BULK_ADD, entry.id, entry.shard);
+      continue;
+    }
+
+    await processBulkAddJob(env, job, budget, CONFIG.BULK_ADD_BATCH_SIZE);
+
+    if (job.status === 'completed' && job.requestedBy && (!budget || budget.canAfford(1))) {
+      try {
+        const keyboard = {
+          inline_keyboard: [
+            [{ text: '📋 لیست کانال‌ها', callback_data: 'menu:list' }],
+            [{ text: '🔙 بازگشت به منو', callback_data: 'menu:main' }]
+          ]
+        };
+        await sendToBale(env.BALE_TOKEN, job.requestedBy, buildBulkAddSummaryText(job), keyboard, budget);
+      } catch (notifyErr) {
+        console.error('[BULK_ADD_NOTIFY_ERROR]', sanitizeError(notifyErr, env));
+      }
+    }
+  }
+}
+
+async function showBulkAddStatus(env, chatId, jobId, messageId = null) {
+  const job = await getBulkAddJob(env, jobId);
+  if (!job) {
+    const text = '❌ کار افزودن گروهی یافت نشد.';
+    if (messageId) {
+      await editMessage(env.BALE_TOKEN, chatId, messageId, text);
+    } else {
+      await sendToBale(env.BALE_TOKEN, chatId, text);
+    }
+    return;
+  }
+
+  const buttons = [];
+  if (job.status === 'pending') {
+    buttons.push([{ text: '🔄 بروزرسانی وضعیت', callback_data: `bulk:status:${job.id}` }]);
+  }
+  buttons.push([{ text: '📋 لیست کانال‌ها', callback_data: 'menu:list' }]);
+  buttons.push([{ text: '🔙 بازگشت به منو', callback_data: 'menu:main' }]);
+
+  const text = buildBulkAddSummaryText(job);
+  const keyboard = { inline_keyboard: buttons };
+  if (messageId) {
+    await editMessage(env.BALE_TOKEN, chatId, messageId, text, keyboard);
+  } else {
+    await sendToBale(env.BALE_TOKEN, chatId, text, keyboard);
+  }
+}
+
 async function handleAddChannels(env, chatId, text) {
-  const args = text.replace('/add', '').trim();
+  const args = text.startsWith('/add') ? text.slice(4).trim() : text.trim();
   if (!args) {
     await sendToBale(env.BALE_TOKEN, chatId, '❌ فرمت اشتباه.');
     return;
   }
   
   const inputs = args.split('\n').map(s => s.trim()).filter(s => s);
-  
-  await sendToBale(env.BALE_TOKEN, chatId, `⏳ در حال پردازش ${inputs.length} کانال...`);
-  
-  const results = [];
-  
-  for (const input of inputs) {
-    try {
-      const channelId = await resolveChannelId(input);
-      
-      if (!channelId) {
-        results.push({ input, status: 'error', msg: 'یافت نشد' });
-        continue;
-      }
-      
-      const existing = await getYTChannel(env, channelId);
-      if (existing) {
-        results.push({ input, status: 'duplicate', msg: 'تکراری' });
-        continue;
-      }
-      
-      const info = await fetchChannelInfo(channelId).catch(() => null);
-      
-      await saveYTChannel(env, channelId, {
-        yt_id: channelId,
-        name: info?.name || 'نامشخص',
-        last_vid: info?.last_vid || '',
-        lastPublishedTs: info?.publishedTs || Date.now(),
-        added_at: Date.now()
-      });
-      
-      await addYTChannelToList(env, channelId);
-      
-      results.push({ input, status: 'success', msg: 'اضافه شد', name: info?.name });
-      
-    } catch (e) {
-      results.push({ input, status: 'error', msg: e.message });
-    }
+  if (inputs.length === 0) {
+    await sendToBale(env.BALE_TOKEN, chatId, '❌ هیچ کانالی وارد نشده است.');
+    return;
   }
   
-  const successCount = results.filter(r => r.status === 'success').length;
-  const report = results.map(r => {
-    if (r.status === 'success') return `✅ ${r.input} → ${r.name}`;
-    if (r.status === 'duplicate') return `⚠️ ${r.input} (تکراری)`;
-    return `❌ ${r.input}: ${r.msg}`;
-  }).join('\n');
+  await sendToBale(env.BALE_TOKEN, chatId, `⏳ در حال ثبت صف و پردازش ${inputs.length} کانال...`);
   
-  const keyboard = {
-    inline_keyboard: [
-      [{ text: '📋 لیست کانال‌ها', callback_data: 'menu:list' }],
-      [{ text: '🔙 بازگشت به منو', callback_data: 'menu:main' }]
-    ]
-  };
+  const job = await createBulkAddJob(env, chatId, inputs);
+  const localBudget = createExecutionBudget(CONFIG.BULK_ADD_WEBHOOK_BUDGET);
+  await processBulkAddJob(env, job, localBudget, CONFIG.BULK_ADD_BATCH_SIZE);
   
-  await sendToBale(env.BALE_TOKEN, chatId, `📊 *نتیجه:*\n${report}\n\n*کل موفق:* ${successCount}`, keyboard);
+  const buttons = [];
+  if (job.status === 'pending') {
+    buttons.push([{ text: '🔄 وضعیت پردازش', callback_data: `bulk:status:${job.id}` }]);
+  }
+  buttons.push([{ text: '📋 لیست کانال‌ها', callback_data: 'menu:list' }]);
+  buttons.push([{ text: '🔙 بازگشت به منو', callback_data: 'menu:main' }]);
+  
+  await sendToBale(env.BALE_TOKEN, chatId, buildBulkAddSummaryText(job), { inline_keyboard: buttons });
 }
 
-async function handleDeleteChannelConfirm(env, chatId, ytId, messageId) {
+async function handleDeleteChannelConfirm(env, chatId, callbackId, ytId, messageId) {
+  if (!ytId || !SAFE_ID_RE.test(ytId)) {
+    await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ شناسه کانال نامعتبر');
+    return;
+  }
+  
   const channel = await getYTChannel(env, ytId);
   
   if (!channel) {
-    await answerCallbackQuery(env.BALE_TOKEN, chatId, '❌ کانال یافت نشد');
+    await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ کانال یافت نشد');
     return;
   }
   
@@ -1509,8 +2368,8 @@ async function handleDeleteChannelConfirm(env, chatId, ytId, messageId) {
     '⚠️ *تأیید حذف کانال*\n' +
     '━━━━━━━━━━━━━━━━━━━━\n\n' +
     `آیا از حذف کانال زیر مطمئن هستید؟\n\n` +
-    `🎬 *${channel.name}*\n` +
-    `\`${channel.yt_id}\`\n\n` +
+    `🎬 *${escapeMarkdown(channel.name || 'نامشخص')}*\n` +
+    `\`${escapeMarkdown(channel.yt_id)}\`\n\n` +
     'این عمل قابل بازگشت نیست.';
   
   const keyboard = {
@@ -1528,24 +2387,29 @@ async function handleDeleteChannelConfirm(env, chatId, ytId, messageId) {
     await sendToBale(env.BALE_TOKEN, chatId, text, keyboard);
   }
   
-  await answerCallbackQuery(env.BALE_TOKEN, chatId);
+  await safeAnswerCallback(env.BALE_TOKEN, callbackId);
 }
 
-async function handleDeleteChannel(env, chatId, ytId, messageId) {
+async function handleDeleteChannel(env, chatId, callbackId, ytId, messageId) {
+  if (!ytId || !SAFE_ID_RE.test(ytId)) {
+    await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ شناسه کانال نامعتبر');
+    return;
+  }
+  
   const channel = await getYTChannel(env, ytId);
   
   if (!channel) {
-    await answerCallbackQuery(env.BALE_TOKEN, chatId, '❌ کانال یافت نشد');
+    await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ کانال یافت نشد');
     return;
   }
   
   await deleteYTChannel(env, ytId);
-  await answerCallbackQuery(env.BALE_TOKEN, chatId, `✅ ${channel.name} حذف شد`);
   await showChannelsMenu(env, chatId, 0, messageId);
+  await safeAnswerCallback(env.BALE_TOKEN, callbackId, `✅ ${String(channel.name || ytId).slice(0, 40)} حذف شد`);
 }
 
 async function handleDeleteChannelCmd(env, chatId, text) {
-  const id = text.replace('/del', '').trim();
+  const id = text.startsWith('/del') ? text.slice(4).trim() : text.trim();
   
   if (!id) {
     await sendToBale(env.BALE_TOKEN, chatId, '❌ آیدی کانال را وارد کنید.');
@@ -1560,7 +2424,7 @@ async function handleDeleteChannelCmd(env, chatId, text) {
   }
   
   await deleteYTChannel(env, id);
-  await sendToBale(env.BALE_TOKEN, chatId, `✅ کانال "${channel.name}" حذف شد.`);
+  await sendToBale(env.BALE_TOKEN, chatId, `✅ کانال "${escapeMarkdown(channel.name || id)}" حذف شد.`);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1657,10 +2521,11 @@ async function showAccountMenu(env, chatId, auth, messageId = null) {
 async function handleStatus(env, chatId, messageId = null) {
   const config = await getConfig(env);
   const owner = await getOwner(env);
-  const admins = await listAdmins(env);
-  const friends = await listFriends(env);
-  const channelIds = await getYTChannelsList(env);
-  const jobsList = await getDeliveryJobsList(env);
+  await syncLegacyDeliveryJobsIfNeeded(env);
+  const deliveryMeta = await getQueueMeta(env, QUEUE_NAMES.DELIVERY);
+  const failedMeta = await getQueueMeta(env, QUEUE_NAMES.FAILED);
+  const bulkMeta = await getQueueMeta(env, QUEUE_NAMES.BULK_ADD);
+  const restoreMeta = await getQueueMeta(env, QUEUE_NAMES.RESTORE);
   
   let kvStatus = '✅ متصل';
   try {
@@ -1689,30 +2554,37 @@ async function handleStatus(env, chatId, messageId = null) {
     'admins': '👔 مدیران'
   };
   
+  const scanState = config.channelScanCursor ? 'در حال ادامهٔ چرخه (Cursor فعال)' : 'ابتدای چرخه';
+  
   const text =
     '📊 *وضعیت سلامت ربات*\n' +
     '━━━━━━━━━━━━━━━━━━━━\n\n' +
     `💾 وضعیت KV: ${kvStatus}\n` +
     `🔗 وضعیت Webhook: ${webhookStatus}\n` +
-    `🌐 آدرس Webhook:\n\`${webhookUrl}\`\n\n` +
-    `🎯 پلن فعال: *${planNames[config.plan]}*\n` +
-    `📺 کانال‌ها: *${channelIds.length}*\n` +
-    `👔 مدیران: *${admins.length}*\n` +
-    `👥 مشترکان: *${friends.filter(f => f.active).length}*\n` +
+    `🌐 آدرس Webhook:\n\`${escapeMarkdown(webhookUrl)}\`\n\n` +
+    `🎯 پلن فعال: *${planNames[config.plan] || 'نامشخص'}*\n` +
+    `👑 Owner: ${owner ? '✅ ثبت‌شده' : '❌ ثبت‌نشده'}\n` +
     `🔔 اعلان‌ها: ${config.notificationsEnabled ? '✅ روشن' : '❌ خاموش'}\n` +
+    `ℹ️ شمارش کل کانال‌ها/مدیران/مشترکان بدون اسکن کامل KV انجام نمی‌شود.\n` +
     (config.plan === 'channel' && config.channelDestination 
-      ? `📢 مقصد: \`${config.channelDestination}\`\n` 
+      ? `📢 مقصد: \`${escapeMarkdown(config.channelDestination)}\`\n` 
       : '') +
-    (jobsList.length > 0 ? `\n⏳ صف اعلان‌ها: *${jobsList.length}* کار معوق\n` : '') +
+    (deliveryMeta && deliveryMeta.hasPending && deliveryMeta.count > 0 ? `\n⏳ صف اعلان‌ها: *${deliveryMeta.count}* کار معوق\n` : '') +
+    (failedMeta && failedMeta.hasPending && failedMeta.count > 0 ? `⚠️ کارهای ناموفق: *${failedMeta.count}* کار\n` : '') +
+    (bulkMeta && bulkMeta.hasPending && bulkMeta.count > 0 ? `📥 افزودن گروهی: *${bulkMeta.count}* کار در حال اجرا\n` : '') +
+    (restoreMeta && restoreMeta.hasPending && restoreMeta.count > 0 ? `📦 بازیابی بکاپ: *${restoreMeta.count}* کار در حال اجرا\n` : '') +
     `\n⏰ آخرین اجرای Cron:\n${lastCron}\n\n` +
-    `📍 ایندکس فعلی: ${config.lastCheckedIndex || 0}`;
+    `📍 وضعیت بررسی کانال‌ها: ${scanState}`;
   
-  const keyboard = {
-    inline_keyboard: [
-      [{ text: '🔄 بروزرسانی', callback_data: 'menu:status' }],
-      [{ text: '🔙 بازگشت به منو', callback_data: 'menu:main' }]
-    ]
-  };
+  const buttons = [
+    [{ text: '🔄 بروزرسانی', callback_data: 'menu:status' }],
+  ];
+  if (failedMeta && failedMeta.hasPending && failedMeta.count > 0) {
+    buttons.push([{ text: `⚠️ کارهای ناموفق (${failedMeta.count})`, callback_data: 'menu:failed_jobs' }]);
+  }
+  buttons.push([{ text: '🔙 بازگشت به منو', callback_data: 'menu:main' }]);
+  
+  const keyboard = { inline_keyboard: buttons };
   
   if (messageId) {
     await editMessage(env.BALE_TOKEN, chatId, messageId, text, keyboard);
@@ -1722,14 +2594,494 @@ async function handleStatus(env, chatId, messageId = null) {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// Backup & Restore
+// Backup & Restore (Strict Validation + Resumable Batches)
 // ═══════════════════════════════════════════════════════════════
+function isPlainObject(val) {
+  return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function isValidEntityId(id) {
+  if (typeof id === 'number' && Number.isSafeInteger(id)) return true;
+  if (typeof id === 'string') {
+    const trimmed = id.trim();
+    return trimmed.length > 0 && trimmed.length <= 64 && CHAT_ID_RE.test(trimmed);
+  }
+  return false;
+}
+
+function sanitizeConfigForBackup(config) {
+  if (!isPlainObject(config)) return {};
+  return {
+    plan: VALID_PLANS.has(config.plan) ? config.plan : 'friends',
+    notificationsEnabled: config.notificationsEnabled !== false,
+    lastCronRun: Number.isFinite(config.lastCronRun) && config.lastCronRun >= 0 ? config.lastCronRun : 0,
+    lastCheckedIndex: Number.isFinite(config.lastCheckedIndex) && config.lastCheckedIndex >= 0 ? config.lastCheckedIndex : 0,
+    channelDestination: typeof config.channelDestination === 'string' && config.channelDestination.trim()
+      ? config.channelDestination.trim()
+      : null,
+    createdAt: Number.isFinite(config.createdAt) && config.createdAt >= 0 ? config.createdAt : Date.now()
+  };
+}
+
+function validateChannelRecord(ch, idx) {
+  if (!isPlainObject(ch)) throw new Error(`رکورد کانال شماره ${idx + 1} نامعتبر است.`);
+  if (typeof ch.yt_id !== 'string' || !YT_CHANNEL_ID_RE.test(ch.yt_id)) {
+    throw new Error(`شناسه کانال شماره ${idx + 1} نامعتبر است.`);
+  }
+  if (ch.name !== undefined && typeof ch.name !== 'string') {
+    throw new Error(`نام کانال ${ch.yt_id} نامعتبر است.`);
+  }
+  if (ch.last_vid !== undefined && typeof ch.last_vid !== 'string') {
+    throw new Error(`last_vid کانال ${ch.yt_id} نامعتبر است.`);
+  }
+  if (ch.lastPublishedTs !== undefined && (!Number.isFinite(ch.lastPublishedTs) || ch.lastPublishedTs < 0)) {
+    throw new Error(`lastPublishedTs کانال ${ch.yt_id} نامعتبر است.`);
+  }
+  if (ch.added_at !== undefined && (!Number.isFinite(ch.added_at) || ch.added_at < 0)) {
+    throw new Error(`added_at کانال ${ch.yt_id} نامعتبر است.`);
+  }
+  if (ch.recentProcessedIds !== undefined) {
+    if (!Array.isArray(ch.recentProcessedIds) || !ch.recentProcessedIds.every(id => typeof id === 'string' && SAFE_ID_RE.test(id))) {
+      throw new Error(`recentProcessedIds کانال ${ch.yt_id} نامعتبر است.`);
+    }
+  }
+  return {
+    yt_id: ch.yt_id,
+    name: ch.name || 'نامشخص',
+    last_vid: ch.last_vid || '',
+    lastPublishedTs: ch.lastPublishedTs !== undefined ? ch.lastPublishedTs : Date.now(),
+    added_at: ch.added_at !== undefined ? ch.added_at : Date.now(),
+    recentProcessedIds: Array.isArray(ch.recentProcessedIds)
+      ? Array.from(new Set(ch.recentProcessedIds)).slice(-CONFIG.RECENT_PROCESSED_IDS_LIMIT)
+      : (ch.last_vid ? [ch.last_vid] : [])
+  };
+}
+
+function validateBackupPayload(backup) {
+  if (!isPlainObject(backup)) {
+    throw new Error('ساختار فایل بکاپ نامعتبر است (باید JSON object باشد).');
+  }
+
+  // Reject any explicitly unsupported version
+  const hasExplicitVersion = Object.prototype.hasOwnProperty.call(backup, 'version') && backup.version !== undefined;
+  if (hasExplicitVersion && backup.version !== 3 && backup.version !== 4) {
+    throw new Error(`نسخه بکاپ (${String(backup.version)}) پشتیبانی نمی‌شود.`);
+  }
+
+  if (backup.timestamp !== undefined) {
+    const parsedTs = typeof backup.timestamp === 'number' ? backup.timestamp : Date.parse(backup.timestamp);
+    if (!Number.isFinite(parsedTs)) {
+      throw new Error('فیلد timestamp در بکاپ نامعتبر است.');
+    }
+  }
+
+  // Version 3 format (explicit version === 3, or legacy unversioned object with `data` object)
+  if (backup.version === 3 || (!hasExplicitVersion && isPlainObject(backup.data))) {
+    const oldState = isPlainObject(backup.data) ? backup.data : backup;
+    const hasKnownField = (
+      Object.prototype.hasOwnProperty.call(oldState, 'adminChatId') ||
+      Object.prototype.hasOwnProperty.call(oldState, 'channels') ||
+      Object.prototype.hasOwnProperty.call(oldState, 'notificationsEnabled')
+    );
+    if (!hasKnownField) {
+      throw new Error('ساختار بکاپ نسخه ۳ ناقص است.');
+    }
+    if (oldState.adminChatId !== undefined && oldState.adminChatId !== null && !isValidEntityId(oldState.adminChatId)) {
+      throw new Error('شناسه adminChatId در بکاپ نسخه ۳ نامعتبر است.');
+    }
+    if (oldState.notificationsEnabled !== undefined && typeof oldState.notificationsEnabled !== 'boolean') {
+      throw new Error('فیلد notificationsEnabled در بکاپ نسخه ۳ نامعتبر است.');
+    }
+    let normalizedChannels = [];
+    if (oldState.channels !== undefined) {
+      if (!Array.isArray(oldState.channels)) {
+        throw new Error('فیلد channels در بکاپ نسخه ۳ باید آرایه باشد.');
+      }
+      normalizedChannels = oldState.channels.map((ch, idx) => validateChannelRecord(ch, idx));
+    }
+    return {
+      version: 3,
+      timestamp: backup.timestamp || null,
+      ownerChatId: oldState.adminChatId ? String(oldState.adminChatId).trim() : null,
+      notificationsEnabled: oldState.notificationsEnabled !== false,
+      config: null,
+      admins: [],
+      requests: [],
+      friends: [],
+      channels: normalizedChannels
+    };
+  }
+
+  if (backup.version !== 4) {
+    throw new Error('نسخه یا ساختار فایل بکاپ نامعتبر است.');
+  }
+
+  // Strict Version 4 validation
+  if (!isPlainObject(backup.config)) {
+    throw new Error('فیلد config در بکاپ نسخه ۴ الزامی و نامعتبر است.');
+  }
+  if (!VALID_PLANS.has(backup.config.plan)) {
+    throw new Error('فیلد config.plan در بکاپ نسخه ۴ نامعتبر است.');
+  }
+  if (typeof backup.config.notificationsEnabled !== 'boolean') {
+    throw new Error('فیلد config.notificationsEnabled در بکاپ نسخه ۴ باید boolean باشد.');
+  }
+  if (backup.config.channelDestination !== undefined && backup.config.channelDestination !== null) {
+    if (typeof backup.config.channelDestination !== 'string' || !CHANNEL_DEST_RE.test(backup.config.channelDestination.trim())) {
+      throw new Error('فیلد config.channelDestination در بکاپ نسخه ۴ نامعتبر است.');
+    }
+  }
+  if (backup.config.lastCronRun !== undefined && (!Number.isFinite(backup.config.lastCronRun) || backup.config.lastCronRun < 0)) {
+    throw new Error('فیلد config.lastCronRun نامعتبر است.');
+  }
+  if (backup.config.lastCheckedIndex !== undefined && (!Number.isFinite(backup.config.lastCheckedIndex) || backup.config.lastCheckedIndex < 0)) {
+    throw new Error('فیلد config.lastCheckedIndex نامعتبر است.');
+  }
+  if (backup.config.createdAt !== undefined && (!Number.isFinite(backup.config.createdAt) || backup.config.createdAt < 0)) {
+    throw new Error('فیلد config.createdAt نامعتبر است.');
+  }
+
+  let normalizedOwner = null;
+  if (backup.owner !== undefined && backup.owner !== null) {
+    if (!isPlainObject(backup.owner) || !isValidEntityId(backup.owner.chatId)) {
+      throw new Error('فیلد owner در بکاپ نسخه ۴ نامعتبر است.');
+    }
+    if (backup.owner.createdAt !== undefined && (!Number.isFinite(backup.owner.createdAt) || backup.owner.createdAt < 0)) {
+      throw new Error('فیلد owner.createdAt نامعتبر است.');
+    }
+    normalizedOwner = {
+      chatId: String(backup.owner.chatId).trim(),
+      createdAt: backup.owner.createdAt !== undefined ? backup.owner.createdAt : Date.now()
+    };
+  }
+
+  if (!Array.isArray(backup.admins)) throw new Error('فیلد admins در بکاپ نسخه ۴ باید آرایه باشد.');
+  const normalizedAdmins = backup.admins.map((admin, idx) => {
+    if (!isPlainObject(admin) || !isValidEntityId(admin.chatId)) {
+      throw new Error(`رکورد مدیر شماره ${idx + 1} نامعتبر است.`);
+    }
+    if (admin.status !== 'active' && admin.status !== 'inactive') {
+      throw new Error(`وضعیت مدیر شماره ${idx + 1} نامعتبر است.`);
+    }
+    if (admin.createdAt !== undefined && (!Number.isFinite(admin.createdAt) || admin.createdAt < 0)) {
+      throw new Error(`createdAt مدیر شماره ${idx + 1} نامعتبر است.`);
+    }
+    return {
+      chatId: String(admin.chatId).trim(),
+      status: admin.status,
+      createdAt: admin.createdAt !== undefined ? admin.createdAt : Date.now()
+    };
+  });
+
+  if (!Array.isArray(backup.requests)) throw new Error('فیلد requests در بکاپ نسخه ۴ باید آرایه باشد.');
+  const normalizedRequests = backup.requests.map((req, idx) => {
+    if (!isPlainObject(req) || !isValidEntityId(req.chatId)) {
+      throw new Error(`رکورد درخواست شماره ${idx + 1} نامعتبر است.`);
+    }
+    if (req.status !== undefined && typeof req.status !== 'string') {
+      throw new Error(`وضعیت درخواست شماره ${idx + 1} نامعتبر است.`);
+    }
+    if (req.requestedAt !== undefined && (!Number.isFinite(req.requestedAt) || req.requestedAt < 0)) {
+      throw new Error(`requestedAt درخواست شماره ${idx + 1} نامعتبر است.`);
+    }
+    return {
+      chatId: String(req.chatId).trim(),
+      status: req.status || 'pending',
+      requestedAt: req.requestedAt !== undefined ? req.requestedAt : Date.now()
+    };
+  });
+
+  if (!Array.isArray(backup.friends)) throw new Error('فیلد friends در بکاپ نسخه ۴ باید آرایه باشد.');
+  const normalizedFriends = backup.friends.map((friend, idx) => {
+    if (!isPlainObject(friend) || !isValidEntityId(friend.chatId)) {
+      throw new Error(`رکورد مشترک شماره ${idx + 1} نامعتبر است.`);
+    }
+    if (typeof friend.active !== 'boolean') {
+      throw new Error(`وضعیت active مشترک شماره ${idx + 1} باید boolean باشد.`);
+    }
+    if (friend.subscribedAt !== undefined && (!Number.isFinite(friend.subscribedAt) || friend.subscribedAt < 0)) {
+      throw new Error(`subscribedAt مشترک شماره ${idx + 1} نامعتبر است.`);
+    }
+    return {
+      chatId: String(friend.chatId).trim(),
+      active: friend.active,
+      subscribedAt: friend.subscribedAt !== undefined ? friend.subscribedAt : Date.now()
+    };
+  });
+
+  if (!Array.isArray(backup.channels)) throw new Error('فیلد channels در بکاپ نسخه ۴ باید آرایه باشد.');
+  const normalizedChannels = backup.channels.map((ch, idx) => validateChannelRecord(ch, idx));
+
+  return {
+    version: 4,
+    timestamp: backup.timestamp || null,
+    ownerChatId: normalizedOwner ? normalizedOwner.chatId : null,
+    notificationsEnabled: backup.config.notificationsEnabled,
+    config: sanitizeConfigForBackup(backup.config),
+    admins: normalizedAdmins,
+    requests: normalizedRequests,
+    friends: normalizedFriends,
+    channels: normalizedChannels
+  };
+}
+
+async function getRestoreJob(env, jobId) {
+  const raw = await env.YOUTUBE_BALE_DB.get(KV_KEYS.RESTORE_JOB(jobId));
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function saveRestoreJob(env, job) {
+  job.updatedAt = Date.now();
+  await kvPutSafe(env, KV_KEYS.RESTORE_JOB(job.id), JSON.stringify(job));
+}
+
+function buildRestoreSummaryText(job) {
+  const statusLabel = job.status === 'completed'
+    ? '✅ تکمیل‌شده'
+    : (job.status === 'failed' ? '❌ ناموفق' : '⏳ در حال بازیابی');
+  let text =
+    '📦 *وضعیت بازیابی بکاپ*\n' +
+    '━━━━━━━━━━━━━━━━━━━━\n\n' +
+    `وضعیت: *${statusLabel}*\n` +
+    `نسخه فایل: *${job.backupVersion}*\n` +
+    `پیشرفت: *${job.appliedOps}* از *${job.totalOps}*\n` +
+    `📺 کانال‌ها: *${job.counts.channels}*\n` +
+    `👥 مشترکان: *${job.counts.friends}*\n` +
+    `👔 مدیران: *${job.counts.admins}*\n` +
+    `⏳ درخواست‌ها: *${job.counts.requests}*\n`;
+
+  if (job.backupTimestamp) {
+    text += `📅 تاریخ بکاپ: ${new Date(job.backupTimestamp).toLocaleString('fa-IR')}\n`;
+  }
+  if (job.status === 'pending') {
+    text += '\nℹ️ باقی رکوردها به‌صورت خودکار در اجرای بعدی Cron بازیابی می‌شوند.';
+  } else if (job.status === 'failed' && job.lastError) {
+    text += `\n⚠️ خطا: ${escapeMarkdown(job.lastError)}\nداده‌های قبلی حذف نشده‌اند.`;
+  }
+  return text;
+}
+
+async function createRestoreJob(env, chatId, validated) {
+  const jobId = `rs_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const ops = [];
+
+  for (const admin of validated.admins) {
+    ops.push({ type: 'admin', id: admin.chatId, data: admin });
+  }
+  for (const req of validated.requests) {
+    ops.push({ type: 'request', id: req.chatId, data: req });
+  }
+  for (const friend of validated.friends) {
+    ops.push({ type: 'friend', id: friend.chatId, data: friend });
+  }
+  for (const ch of validated.channels) {
+    ops.push({ type: 'channel', id: ch.yt_id, data: ch });
+  }
+  if (validated.ownerChatId) {
+    ops.push({ type: 'owner_if_missing', id: validated.ownerChatId, data: { chatId: validated.ownerChatId } });
+  }
+  // Apply config LAST so partial restore never activates incomplete settings prematurely
+  if (validated.version === 4 && validated.config) {
+    ops.push({ type: 'config_v4', id: 'config', data: validated.config });
+  } else if (validated.version === 3) {
+    ops.push({ type: 'config_v3', id: 'config', data: { notificationsEnabled: validated.notificationsEnabled } });
+  }
+
+  const chunkSize = CONFIG.RESTORE_CHUNK_SIZE;
+  const totalChunks = Math.ceil(ops.length / chunkSize);
+
+  for (let i = 0; i < totalChunks; i++) {
+    const chunk = ops.slice(i * chunkSize, (i + 1) * chunkSize);
+    await kvPutSafe(env, KV_KEYS.RESTORE_CHUNK(jobId, i), JSON.stringify(chunk));
+  }
+
+  const job = {
+    id: jobId,
+    requestedBy: chatId,
+    status: 'pending',
+    backupVersion: validated.version,
+    backupTimestamp: validated.timestamp,
+    totalOps: ops.length,
+    appliedOps: 0,
+    totalChunks,
+    chunkIndex: 0,
+    itemIndex: 0,
+    counts: {
+      channels: validated.channels.length,
+      friends: validated.friends.length,
+      admins: validated.admins.length,
+      requests: validated.requests.length
+    },
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    completedAt: null,
+    lastError: null
+  };
+
+  await saveRestoreJob(env, job);
+  await enqueueToShardQueue(env, QUEUE_NAMES.RESTORE, jobId);
+  return job;
+}
+
+async function processRestoreJob(env, job, maxOps = CONFIG.RESTORE_BATCH_SIZE) {
+  let processedNow = 0;
+
+  while (processedNow < maxOps && job.chunkIndex < job.totalChunks) {
+    const chunkKey = KV_KEYS.RESTORE_CHUNK(job.id, job.chunkIndex);
+    const chunkRaw = await env.YOUTUBE_BALE_DB.get(chunkKey);
+    if (!chunkRaw) {
+      job.status = 'failed';
+      job.lastError = `Chunk ${job.chunkIndex} missing during restore`;
+      await saveRestoreJob(env, job);
+      return job;
+    }
+
+    let chunk;
+    try {
+      chunk = JSON.parse(chunkRaw);
+      if (!Array.isArray(chunk)) throw new Error('Invalid restore chunk');
+    } catch (e) {
+      job.status = 'failed';
+      job.lastError = sanitizeError(e, env);
+      await saveRestoreJob(env, job);
+      return job;
+    }
+
+    while (job.itemIndex < chunk.length && processedNow < maxOps) {
+      const op = chunk[job.itemIndex];
+      try {
+        if (op.type === 'admin') {
+          await saveAdmin(env, op.id, op.data);
+        } else if (op.type === 'request') {
+          await saveAdminRequest(env, op.id, op.data);
+        } else if (op.type === 'friend') {
+          await saveFriend(env, op.id, op.data);
+        } else if (op.type === 'channel') {
+          await saveYTChannel(env, op.id, op.data);
+        } else if (op.type === 'owner_if_missing') {
+          const existingOwner = await getOwner(env);
+          if (!existingOwner) {
+            await setOwner(env, String(op.id));
+          }
+        } else if (op.type === 'config_v4') {
+          const existingConfig = await getConfig(env);
+          await saveConfig(env, {
+            ...existingConfig,
+            ...op.data,
+            channelScanCursor: null,
+            channelScanPageKeys: null,
+            channelScanPageIndex: 0,
+            channelScanListComplete: false
+          });
+        } else if (op.type === 'config_v3') {
+          const existingConfig = await getConfig(env);
+          existingConfig.notificationsEnabled = op.data.notificationsEnabled !== false;
+          existingConfig.channelScanCursor = null;
+          existingConfig.channelScanPageKeys = null;
+          existingConfig.channelScanPageIndex = 0;
+          existingConfig.channelScanListComplete = false;
+          await saveConfig(env, existingConfig);
+        }
+        job.itemIndex++;
+        job.appliedOps++;
+        processedNow++;
+      } catch (e) {
+        job.status = 'failed';
+        job.lastError = sanitizeError(e, env);
+        await saveRestoreJob(env, job);
+        return job;
+      }
+    }
+
+    if (job.itemIndex >= chunk.length) {
+      await env.YOUTUBE_BALE_DB.delete(chunkKey);
+      job.chunkIndex++;
+      job.itemIndex = 0;
+    }
+  }
+
+  if (job.chunkIndex >= job.totalChunks) {
+    job.status = 'completed';
+    job.completedAt = Date.now();
+    job.lastError = null;
+    await saveRestoreJob(env, job);
+    await removeFromShardQueue(env, QUEUE_NAMES.RESTORE, job.id);
+  } else {
+    await saveRestoreJob(env, job);
+  }
+
+  return job;
+}
+
+async function processPendingRestoreJobs(env, budget = null) {
+  const { entries } = await getNextShardQueueEntries(env, QUEUE_NAMES.RESTORE, 1);
+  if (entries.length === 0) return false;
+
+  let configMayHaveChanged = false;
+  for (const entry of entries) {
+    const job = await getRestoreJob(env, entry.id);
+    if (!job || job.status === 'completed') {
+      await removeFromShardQueue(env, QUEUE_NAMES.RESTORE, entry.id, entry.shard);
+      continue;
+    }
+    if (job.status === 'failed') {
+      continue;
+    }
+
+    await processRestoreJob(env, job, CONFIG.RESTORE_BATCH_SIZE);
+    if (job.status === 'completed') {
+      configMayHaveChanged = true;
+    }
+
+    if ((job.status === 'completed' || job.status === 'failed') && job.requestedBy && (!budget || budget.canAfford(1))) {
+      try {
+        await sendToBale(env.BALE_TOKEN, job.requestedBy, buildRestoreSummaryText(job), null, budget);
+      } catch (notifyErr) {
+        console.error('[RESTORE_NOTIFY_ERROR]', sanitizeError(notifyErr, env));
+      }
+    }
+  }
+  return configMayHaveChanged;
+}
+
+async function showRestoreStatus(env, chatId, jobId, messageId = null) {
+  const job = await getRestoreJob(env, jobId);
+  if (!job) {
+    const text = '❌ کار بازیابی یافت نشد.';
+    if (messageId) {
+      await editMessage(env.BALE_TOKEN, chatId, messageId, text);
+    } else {
+      await sendToBale(env.BALE_TOKEN, chatId, text);
+    }
+    return;
+  }
+
+  const buttons = [];
+  if (job.status === 'pending') {
+    buttons.push([{ text: '🔄 بروزرسانی وضعیت', callback_data: `restore:status:${job.id}` }]);
+  }
+  buttons.push([{ text: '🔙 بازگشت به منو', callback_data: 'menu:main' }]);
+
+  const text = buildRestoreSummaryText(job);
+  const keyboard = { inline_keyboard: buttons };
+  if (messageId) {
+    await editMessage(env.BALE_TOKEN, chatId, messageId, text, keyboard);
+  } else {
+    await sendToBale(env.BALE_TOKEN, chatId, text, keyboard);
+  }
+}
+
 async function showBackupMenu(env, chatId, messageId = null) {
   const text = 
     '📦 *بکاپ و بازیابی*\n' +
     '━━━━━━━━━━━━━━━━━━━━\n\n' +
     '• بکاپ شامل تمام تنظیمات، مدیران، مشترکان و کانال‌ها است\n' +
-    '• رمز عبور و نشست‌ها در بکاپ ذخیره نمی‌شوند\n' +
+    '• رمز عبور، نشست‌ها، اطلاعات بازخورد و تاریخچه کپی در بکاپ ذخیره نمی‌شوند\n' +
     '• برای بازیابی، فایل بکاپ را ارسال کنید';
   
   const keyboard = {
@@ -1750,13 +3102,36 @@ async function handleBackup(env, chatId) {
   await sendToBale(env.BALE_TOKEN, chatId, '⏳ در حال تهیه بکاپ...');
   
   try {
-    const config = await getConfig(env);
-    const owner = await getOwner(env);
-    const admins = await listAdmins(env);
-    const requests = await listAdminRequests(env);
-    const friends = await listFriends(env);
-    const channelIds = await getYTChannelsList(env);
-    const channels = await getYTChannelBatch(env, channelIds);
+    const config = sanitizeConfigForBackup(await getConfig(env));
+    const ownerRaw = await getOwner(env);
+    const owner = ownerRaw && ownerRaw.chatId
+      ? { chatId: String(ownerRaw.chatId), createdAt: ownerRaw.createdAt || Date.now() }
+      : null;
+    const admins = (await listAdmins(env)).map(a => ({
+      chatId: String(a.chatId),
+      status: a.status === 'inactive' ? 'inactive' : 'active',
+      createdAt: a.createdAt || Date.now()
+    }));
+    const requests = (await listAdminRequests(env)).map(r => ({
+      chatId: String(r.chatId),
+      status: r.status || 'pending',
+      requestedAt: r.requestedAt || Date.now()
+    }));
+    const friends = (await listFriends(env)).map(f => ({
+      chatId: String(f.chatId),
+      active: Boolean(f.active),
+      subscribedAt: f.subscribedAt || Date.now()
+    }));
+    const channels = (await listAllByPrefix(env, 'yt_channel:')).map(ch => ({
+      yt_id: ch.yt_id,
+      name: ch.name || 'نامشخص',
+      last_vid: ch.last_vid || '',
+      lastPublishedTs: Number.isFinite(ch.lastPublishedTs) ? ch.lastPublishedTs : 0,
+      added_at: Number.isFinite(ch.added_at) ? ch.added_at : Date.now(),
+      recentProcessedIds: Array.isArray(ch.recentProcessedIds)
+        ? ch.recentProcessedIds.slice(-CONFIG.RECENT_PROCESSED_IDS_LIMIT)
+        : (ch.last_vid ? [ch.last_vid] : [])
+    }));
     
     const backupData = {
       version: 4,
@@ -1778,10 +3153,10 @@ async function handleBackup(env, chatId) {
     formData.append('caption', '📦 بکاپ ربات یوتیوب - نسخه ۴\nبرای بازیابی: فایل را ارسال کنید و /restore را بزنید.');
     formData.append('document', blob, fileName);
     
-    const res = await fetchWithTimeout(`https://tapi.bale.ai/bot${env.BALE_TOKEN}/sendDocument`, {
+    const res = await fetchWithBudget(`https://tapi.bale.ai/bot${env.BALE_TOKEN}/sendDocument`, {
       method: 'POST',
       body: formData
-    });
+    }, CONFIG.FETCH_TIMEOUT, null);
     
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.ok) throw new Error(data.description || 'Failed to send document');
@@ -1789,450 +3164,996 @@ async function handleBackup(env, chatId) {
     await sendToBale(env.BALE_TOKEN, chatId, '✅ بکاپ با موفقیت ارسال شد.');
     
   } catch (e) {
-    console.error('[BACKUP ERROR]', e);
-    await sendToBale(env.BALE_TOKEN, chatId, `❌ خطا در بکاپ: ${e.message}`);
+    const safeMsg = sanitizeError(e, env);
+    console.error('[BACKUP ERROR]', safeMsg);
+    await sendToBale(env.BALE_TOKEN, chatId, `❌ خطا در بکاپ: ${escapeMarkdown(safeMsg)}`);
   }
 }
 
 async function handleRestore(env, chatId, fileId) {
-  await sendToBale(env.BALE_TOKEN, chatId, '⏳ در حال بازیابی بکاپ...');
+  await sendToBale(env.BALE_TOKEN, chatId, '⏳ در حال بررسی و اعتبارسنجی بکاپ...');
   
   try {
-    const fileRes = await fetchWithTimeout(`https://tapi.bale.ai/bot${env.BALE_TOKEN}/getFile?file_id=${fileId}`);
-    if (!fileRes.ok) throw new Error('GetFile failed');
+    if (!fileId || typeof fileId !== 'string') {
+      throw new Error('شناسه فایل نامعتبر است.');
+    }
+
+    const fileRes = await fetchWithBudget(
+      `https://tapi.bale.ai/bot${env.BALE_TOKEN}/getFile?file_id=${encodeURIComponent(fileId)}`,
+      {},
+      CONFIG.FETCH_TIMEOUT,
+      null
+    );
+    if (!fileRes.ok) throw new Error('دریافت اطلاعات فایل ناموفق بود.');
     
-    const fileData = await fileRes.json();
-    const filePath = fileData.result?.file_path;
-    if (!filePath) throw new Error('No file path');
+    const fileData = await fileRes.json().catch(() => ({}));
+    const filePath = fileData.ok !== false ? fileData.result?.file_path : null;
+    if (!filePath || typeof filePath !== 'string') throw new Error('مسیر فایل در پاسخ API یافت نشد.');
     
-    const downloadRes = await fetchWithTimeout(`https://tapi.bale.ai/file/bot${env.BALE_TOKEN}/${filePath}`);
-    if (!downloadRes.ok) throw new Error('Download failed');
+    const downloadRes = await fetchWithBudget(
+      `https://tapi.bale.ai/file/bot${env.BALE_TOKEN}/${filePath}`,
+      {},
+      CONFIG.FETCH_TIMEOUT,
+      null
+    );
+    if (!downloadRes.ok) throw new Error('دانلود فایل بکاپ ناموفق بود.');
     
     const content = await downloadRes.text();
-    const backup = JSON.parse(content);
-    
-    if (!backup.data && !backup.config) {
-      throw new Error('Invalid backup structure');
+    let backup;
+    try {
+      backup = JSON.parse(content);
+    } catch {
+      throw new Error('فایل JSON معتبر نیست.');
     }
     
-    // Support old format (version 3) and new format (version 4)
-    if (backup.version === 3 || backup.data) {
-      const oldState = backup.data || backup;
-      
-      if (oldState.adminChatId) {
-        const existingOwner = await getOwner(env);
-        if (!existingOwner) {
-          await setOwner(env, oldState.adminChatId);
-        }
-      }
-      
-      if (Array.isArray(oldState.channels)) {
-        const channelIds = [];
-        for (const ch of oldState.channels) {
-          await saveYTChannel(env, ch.yt_id, {
-            yt_id: ch.yt_id,
-            name: ch.name || 'نامشخص',
-            last_vid: ch.last_vid || '',
-            lastPublishedTs: ch.lastPublishedTs || Date.now(),
-            added_at: ch.added_at || Date.now()
-          });
-          channelIds.push(ch.yt_id);
-        }
-        await env.YOUTUBE_BALE_DB.put(KV_KEYS.YT_CHANNELS_LIST, JSON.stringify(channelIds));
-      }
-      
-      const config = await getConfig(env);
-      config.notificationsEnabled = oldState.notificationsEnabled !== false;
-      await saveConfig(env, config);
-      
-    } else if (backup.version === 4) {
-      if (backup.owner && !await getOwner(env)) {
-        await setOwner(env, backup.owner.chatId);
-      }
-      
-      if (backup.config) {
-        await saveConfig(env, backup.config);
-      }
-      
-      if (Array.isArray(backup.admins)) {
-        for (const admin of backup.admins) {
-          await saveAdmin(env, admin.chatId, admin);
-        }
-      }
-      
-      if (Array.isArray(backup.requests)) {
-        for (const req of backup.requests) {
-          await saveAdminRequest(env, req.chatId, req);
-        }
-      }
-      
-      if (Array.isArray(backup.friends)) {
-        for (const friend of backup.friends) {
-          await saveFriend(env, friend.chatId, friend);
-        }
-      }
-      
-      if (Array.isArray(backup.channels)) {
-        const channelIds = [];
-        for (const ch of backup.channels) {
-          await saveYTChannel(env, ch.yt_id, ch);
-          channelIds.push(ch.yt_id);
-        }
-        await env.YOUTUBE_BALE_DB.put(KV_KEYS.YT_CHANNELS_LIST, JSON.stringify(channelIds));
-      }
-    }
+    // Validate EVERYTHING before writing a single key to KV
+    const validated = validateBackupPayload(backup);
     
-    await sendToBale(env.BALE_TOKEN, chatId,
-      `✅ بکاپ با موفقیت بازیابی شد.\n` +
-      `📅 تاریخ بکاپ: ${new Date(backup.timestamp).toLocaleString('fa-IR')}\n` +
-      `📺 کانال‌ها: ${(backup.channels || backup.data?.channels || []).length}\n` +
-      `👥 مشترکان: ${(backup.friends || []).length}\n` +
-      `👔 مدیران: ${(backup.admins || []).length}`
+    const job = await createRestoreJob(env, chatId, validated);
+    await processRestoreJob(env, job, CONFIG.RESTORE_BATCH_SIZE);
+    
+    const buttons = [];
+    if (job.status === 'pending') {
+      buttons.push([{ text: '🔄 وضعیت بازیابی', callback_data: `restore:status:${job.id}` }]);
+    }
+    buttons.push([{ text: '🔙 بازگشت به منو', callback_data: 'menu:main' }]);
+    
+    await sendToBale(
+      env.BALE_TOKEN,
+      chatId,
+      buildRestoreSummaryText(job),
+      { inline_keyboard: buttons }
     );
     
   } catch (e) {
-    console.error('[RESTORE ERROR]', e);
-    await sendToBale(env.BALE_TOKEN, chatId, `❌ خطا در بازیابی: ${e.message}`);
+    const safeMsg = sanitizeError(e, env);
+    console.error('[RESTORE ERROR]', safeMsg);
+    await sendToBale(env.BALE_TOKEN, chatId, `❌ خطا در بازیابی: ${escapeMarkdown(safeMsg)}`);
   }
 }
 
+// ═══════════════════════════════════════════════════════════════
+// Failed Delivery Jobs Panel
+// ═══════════════════════════════════════════════════════════════
+async function showFailedJobsMenu(env, chatId, page = 0, messageId = null) {
+  const pageInfo = await listShardQueuePage(env, QUEUE_NAMES.FAILED, page, CONFIG.PAGE_SIZE);
+  let text =
+    '⚠️ *کارهای ارسال ناموفق*\n' +
+    '━━━━━━━━━━━━━━━━━━━━\n\n';
+
+  const buttons = [];
+  if (pageInfo.ids.length === 0) {
+    text += '✅ هیچ کار ناموفقی وجود ندارد.\n';
+  } else {
+    text += `📄 صفحه ${pageInfo.page + 1}${pageInfo.hasNext ? ' (صفحات بیشتر موجود است)' : ' (پایان فهرست)'}\n\n`;
+    for (const jobId of pageInfo.ids) {
+      const job = await getDeliveryJob(env, jobId);
+      if (!job) continue;
+      text += `🎬 \`${escapeMarkdown(job.videoId || job.id)}\` (${escapeMarkdown(job.mode || job.plan || '?')})\n`;
+      text += `   تلاش‌ها: ${job.attempts || 0} | ارسال‌شده: ${job.sentCount || 0}\n`;
+      if (job.lastError) {
+        text += `   خطا: ${escapeMarkdown(String(job.lastError).slice(0, 80))}\n`;
+      }
+      text += '\n';
+      buttons.push([
+        { text: `🔁 تلاش مجدد ${job.id}`, callback_data: `jobs:retry:${job.id}` },
+        { text: '🗑 حذف', callback_data: `jobs:dismiss:${job.id}` }
+      ]);
+    }
+  }
+
+  const navButtons = [];
+  if (pageInfo.hasPrev) {
+    navButtons.push({ text: '◀️ قبلی', callback_data: `jobs:failed:list:${pageInfo.page - 1}` });
+  }
+  if (pageInfo.hasNext) {
+    navButtons.push({ text: 'بعدی ▶️', callback_data: `jobs:failed:list:${pageInfo.page + 1}` });
+  }
+  if (navButtons.length > 0) buttons.push(navButtons);
+  buttons.push([{ text: '🔙 بازگشت', callback_data: 'menu:main' }]);
+
+  const keyboard = { inline_keyboard: buttons };
+  if (messageId) {
+    await editMessage(env.BALE_TOKEN, chatId, messageId, text, keyboard);
+  } else {
+    await sendToBale(env.BALE_TOKEN, chatId, text, keyboard);
+  }
+}
 
 // ═══════════════════════════════════════════════════════════════
-// Cron Job & Notification Delivery (Optimized for CF Free)
+// Cron Job & Notification Delivery (Shared Execution Budget)
 // ═══════════════════════════════════════════════════════════════
+function computeRetryDelayMs(attempts) {
+  const exp = Math.max(0, attempts - 1);
+  return Math.min(CONFIG.RETRY_BASE_DELAY_MS * Math.pow(2, exp), CONFIG.RETRY_MAX_DELAY_MS);
+}
+
+function findNewVideos(channel, entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return { newVideos: [], baselineEntry: null };
+
+  const sorted = [...entries].sort((a, b) => {
+    const tsA = Number.isFinite(a.publishedTs) ? a.publishedTs : 0;
+    const tsB = Number.isFinite(b.publishedTs) ? b.publishedTs : 0;
+    if (tsA !== tsB) return tsA - tsB;
+    return String(a.videoId).localeCompare(String(b.videoId));
+  });
+
+  const lastVid = channel.last_vid || '';
+  const lastTs = Number.isFinite(channel.lastPublishedTs) ? channel.lastPublishedTs : 0;
+
+  // Guard against dumping historical archive for an uninitialized channel
+  if (!lastVid && lastTs <= 0) {
+    return { newVideos: [], baselineEntry: sorted[sorted.length - 1] };
+  }
+
+  const seenIds = new Set(Array.isArray(channel.recentProcessedIds) ? channel.recentProcessedIds : []);
+  if (lastVid) seenIds.add(lastVid);
+
+  const anchorIdx = lastVid ? sorted.findIndex(e => e.videoId === lastVid) : -1;
+  const newVideos = [];
+
+  for (let i = 0; i < sorted.length; i++) {
+    const entry = sorted[i];
+    if (!entry || !entry.videoId || seenIds.has(entry.videoId)) continue;
+    const entryTs = Number.isFinite(entry.publishedTs) ? entry.publishedTs : 0;
+
+    if (lastTs > 0) {
+      if (entryTs > lastTs) {
+        newVideos.push(entry);
+      } else if (entryTs === lastTs && entry.videoId !== lastVid && (anchorIdx === -1 || i > anchorIdx)) {
+        newVideos.push(entry);
+      }
+    } else if (anchorIdx !== -1 && i > anchorIdx) {
+      newVideos.push(entry);
+    }
+  }
+
+  return { newVideos, baselineEntry: null };
+}
+
 async function runCron(env) {
-  const config = await getConfig(env);
-  
-  if (config.notificationsEnabled === false) return;
-  
+  let config = await getConfig(env);
   const owner = await getOwner(env);
   if (!owner) return;
-  
-  const channelIds = await getYTChannelsList(env);
-  if (channelIds.length === 0) return;
-  
-  // Process pending delivery jobs first (using index list, not KV.list)
-  await processPendingJobs(env, config, owner);
-  
-  // Check YouTube channels for new videos
-  const startIdx = config.lastCheckedIndex || 0;
-  const endIdx = Math.min(startIdx + CONFIG.BATCH_SIZE, channelIds.length);
-  const batchIds = channelIds.slice(startIdx, endIdx);
-  
-  let subrequestsUsed = 0;
-  const newVideos = [];
-  let stateChanged = false;
-  let actualEndIdx = startIdx;
-  
-  for (let i = 0; i < batchIds.length; i++) {
-    if (subrequestsUsed >= CONFIG.MAX_SUBREQUESTS) {
-      // Stop here, don't advance cursor past unprocessed channels
-      actualEndIdx = startIdx + i;
-      break;
-    }
-    
-    const ytId = batchIds[i];
-    const channel = await getYTChannel(env, ytId);
-    if (!channel) {
-      actualEndIdx = startIdx + i + 1;
-      continue;
-    }
-    
-    try {
-      const info = await fetchChannelInfo(channel.yt_id);
-      subrequestsUsed++;
-      
-      if (!info.last_vid) {
-        actualEndIdx = startIdx + i + 1;
-        continue;
+
+  const budget = createExecutionBudget(CONFIG.MAX_SUBREQUESTS, CONFIG.MAX_CONCURRENT_FETCHES);
+
+  // 1) Continue any pending resumable restore jobs (independent of notifications/channels)
+  const restoredConfig = await processPendingRestoreJobs(env, budget);
+  if (restoredConfig) {
+    config = await getConfig(env);
+  }
+
+  let configDirty = false;
+  let enqueuedCount = 0;
+
+  if (config.notificationsEnabled !== false) {
+    // 2) Process pending delivery jobs FIRST — completely independent of YouTube channel list
+    await processPendingJobs(env, config, owner, budget);
+
+    // 3) Check YouTube channels for new videos using remaining shared budget
+    if (budget.canAfford(1)) {
+      let pageKeys = Array.isArray(config.channelScanPageKeys) ? config.channelScanPageKeys : null;
+      let pageIndex = Number.isInteger(config.channelScanPageIndex) && config.channelScanPageIndex >= 0
+        ? config.channelScanPageIndex
+        : 0;
+      let listComplete = Boolean(config.channelScanListComplete);
+
+      if (!pageKeys || pageIndex >= pageKeys.length) {
+        const pageRes = await kvListPage(env, 'yt_channel:', config.channelScanCursor || null, CONFIG.BATCH_SIZE);
+        if (pageRes.keys.length === 0 && pageRes.list_complete) {
+          if (config.channelScanCursor || config.channelScanPageKeys || config.channelScanPageIndex || config.channelScanListComplete) {
+            config.channelScanCursor = null;
+            config.channelScanPageKeys = null;
+            config.channelScanPageIndex = 0;
+            config.channelScanListComplete = false;
+            config.lastCheckedIndex = 0;
+            configDirty = true;
+          }
+          pageKeys = [];
+        } else {
+          pageKeys = pageRes.keys.map(k => k.name);
+          pageIndex = 0;
+          listComplete = pageRes.list_complete;
+          config.channelScanCursor = pageRes.list_complete ? null : pageRes.cursor;
+          config.channelScanPageKeys = pageKeys;
+          config.channelScanPageIndex = 0;
+          config.channelScanListComplete = listComplete;
+          configDirty = true;
+        }
       }
-      
-      const isNew = info.last_vid !== channel.last_vid &&
-                    (info.publishedTs || 0) > (channel.lastPublishedTs || 0);
-      
-      if (!isNew) {
-        actualEndIdx = startIdx + i + 1;
-        continue;
+
+      while (pageIndex < pageKeys.length) {
+        if (!budget.canAfford(1)) {
+          break;
+        }
+
+        const keyName = pageKeys[pageIndex];
+        const rawChannel = await env.YOUTUBE_BALE_DB.get(keyName);
+        if (!rawChannel) {
+          pageIndex++;
+          config.channelScanPageIndex = pageIndex;
+          configDirty = true;
+          continue;
+        }
+
+        let channel;
+        try {
+          channel = JSON.parse(rawChannel);
+        } catch {
+          pageIndex++;
+          config.channelScanPageIndex = pageIndex;
+          configDirty = true;
+          continue;
+        }
+
+        let info;
+        try {
+          info = await fetchChannelInfo(channel.yt_id, budget);
+        } catch (e) {
+          if (e && e.isBudgetExhausted) {
+            break;
+          }
+          console.error(`[CRON] Error in ${channel.yt_id}:`, sanitizeError(e, env));
+          pageIndex++;
+          config.channelScanPageIndex = pageIndex;
+          configDirty = true;
+          continue;
+        }
+
+        const entries = Array.isArray(info.entries) ? info.entries : [];
+        const { newVideos, baselineEntry } = findNewVideos(channel, entries);
+
+        if (baselineEntry) {
+          channel.last_vid = baselineEntry.videoId;
+          channel.lastPublishedTs = baselineEntry.publishedTs || Date.now();
+          channel.recentProcessedIds = entries.slice(-CONFIG.RECENT_PROCESSED_IDS_LIMIT).map(e => e.videoId);
+          if (info.name && info.name !== 'نامشخص') channel.name = info.name;
+          await saveYTChannel(env, channel.yt_id, channel);
+          pageIndex++;
+          config.channelScanPageIndex = pageIndex;
+          configDirty = true;
+          continue;
+        }
+
+        let enqueueFailed = false;
+        let channelUpdated = false;
+        for (const video of newVideos) {
+          try {
+            const channelName = (info.name && info.name !== 'نامشخص') ? info.name : (channel.name || 'نامشخص');
+            await enqueueVideoJob(env, config, owner, channel, channelName, video);
+
+            // Advance channel state ONLY AFTER job creation succeeds
+            channel.last_vid = video.videoId;
+            channel.lastPublishedTs = Math.max(channel.lastPublishedTs || 0, video.publishedTs || 0);
+            const recent = Array.isArray(channel.recentProcessedIds) ? [...channel.recentProcessedIds] : [];
+            if (!recent.includes(video.videoId)) recent.push(video.videoId);
+            channel.recentProcessedIds = recent.slice(-CONFIG.RECENT_PROCESSED_IDS_LIMIT);
+            if (info.name && info.name !== 'نامشخص') channel.name = info.name;
+
+            try {
+              await saveYTChannel(env, channel.yt_id, channel);
+            } catch (chSaveErr) {
+              console.error(`[CRON] Failed saving channel state for ${channel.yt_id}:`, sanitizeError(chSaveErr, env));
+              enqueueFailed = true;
+              break;
+            }
+            channelUpdated = true;
+            enqueuedCount++;
+          } catch (e) {
+            console.error('[ENQUEUE ERROR]', sanitizeError(e, env));
+            enqueueFailed = true;
+            break;
+          }
+        }
+
+        if (channelUpdated) {
+          configDirty = true;
+        }
+        if (enqueueFailed) {
+          // Do not advance scan index past the channel whose job creation failed
+          break;
+        }
+
+        pageIndex++;
+        config.channelScanPageIndex = pageIndex;
+        configDirty = true;
       }
-      
-      newVideos.push({ channel, info });
-      actualEndIdx = startIdx + i + 1;
-      
-    } catch (e) {
-      console.error(`[CRON] Error in ${channel.yt_id}:`, e);
-      actualEndIdx = startIdx + i + 1;
+
+      if (pageKeys && pageIndex >= pageKeys.length) {
+        if (listComplete) {
+          config.channelScanCursor = null;
+          config.channelScanPageKeys = null;
+          config.channelScanPageIndex = 0;
+          config.channelScanListComplete = false;
+          config.lastCheckedIndex = 0;
+        } else {
+          config.channelScanPageKeys = null;
+          config.channelScanPageIndex = 0;
+        }
+        configDirty = true;
+      }
+    }
+
+    // 4) Start delivering newly enqueued jobs if shared budget still permits
+    if (enqueuedCount > 0 && budget.canAfford(2)) {
+      await processPendingJobs(env, config, owner, budget);
     }
   }
-  
-  // Deliver new videos
-  for (const { channel, info } of newVideos) {
-    try {
-      await deliverVideo(env, config, owner, channel, info);
-      
-      // Only mark as delivered AFTER successful job creation
-      channel.last_vid = info.last_vid;
-      channel.lastPublishedTs = info.publishedTs || Date.now();
-      await saveYTChannel(env, channel.yt_id, channel);
-      stateChanged = true;
-      
-    } catch (e) {
-      console.error('[DELIVERY ERROR]', e);
-      // Don't update last_vid - will retry next cron
-    }
+
+  // 5) Continue pending bulk channel add jobs if budget still permits
+  if (budget.canAfford(2)) {
+    await processPendingBulkAddJobs(env, budget);
   }
-  
-  // Update config only if needed
-  const newLastIdx = actualEndIdx >= channelIds.length ? 0 : actualEndIdx;
-  if (newLastIdx !== (config.lastCheckedIndex || 0) || stateChanged) {
-    config.lastCheckedIndex = newLastIdx;
+
+  if (configDirty || enqueuedCount > 0) {
     config.lastCronRun = Date.now();
     await saveConfig(env, config);
   }
 }
 
-async function processPendingJobs(env, config, owner) {
-  const jobsList = await getDeliveryJobsList(env);
-  if (jobsList.length === 0) return;
-  
-  for (const jobId of jobsList) {
+async function processPendingJobs(env, config, owner, budget) {
+  await syncLegacyDeliveryJobsIfNeeded(env);
+
+  // Fast O(1) idle check: ZERO KV.list when no active delivery jobs exist
+  const { entries } = await getNextShardQueueEntries(env, QUEUE_NAMES.DELIVERY, 2);
+  if (entries.length === 0) return;
+
+  const now = Date.now();
+
+  for (const entry of entries) {
+    const jobId = entry.id;
     const job = await getDeliveryJob(env, jobId);
     if (!job) {
-      await removeDeliveryJobFromList(env, jobId);
+      await removeDeliveryJobFromList(env, jobId, entry.shard);
       continue;
     }
-    
+
     if (job.status === 'completed') {
       await deleteDeliveryJob(env, jobId);
-      await removeDeliveryJobFromList(env, jobId);
+      await removeDeliveryJobFromList(env, jobId, entry.shard);
       continue;
     }
-    
-    await processDeliveryJob(env, config, owner, job);
+
+    // Handle failed job awaiting its one-time owner alert
+    if (job.status === 'failed') {
+      if (!job.ownerNotified && owner && owner.chatId && (!budget || budget.canAfford(1))) {
+        await notifyOwnerJobFailedOnce(env, owner, job, budget);
+      }
+      if (job.ownerNotified || !owner || !owner.chatId) {
+        await moveJobToFailedQueue(env, job, entry.shard);
+      }
+      continue;
+    }
+
+    if (job.nextAttemptAt && job.nextAttemptAt > now) {
+      continue;
+    }
+
+    if (budget && !budget.canAfford(2)) {
+      break;
+    }
+
+    try {
+      await processDeliveryJob(env, config, owner, job, budget, entry.shard);
+    } catch (jobErr) {
+      console.error('[PROCESS_JOB_ERROR]', sanitizeError(jobErr, env));
+    }
   }
 }
 
-async function deliverVideo(env, config, owner, channel, info) {
-  const thumbnailUrl = info.thumbnail || `https://img.youtube.com/vi/${info.last_vid}/hqdefault.jpg`;
-  const captionText = buildVideoCaption(channel.name, info, channel.yt_id);
-  const videoUrl = `https://youtu.be/${info.last_vid}`;
-  
+async function notifyOwnerJobFailedOnce(env, owner, job, budget) {
+  if (job.ownerNotified) return;
+  if (budget && !budget.canAfford(1)) return;
+  try {
+    const modeLabel = job.mode === 'channel' ? 'کانال' : (job.mode === 'friends' ? 'دوستان' : 'مدیران');
+    const msg =
+      `❌ *خطای نهایی ارسال اعلان (${modeLabel})*\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n\n` +
+      `ویدیو: ${job.videoUrl}\n` +
+      `تلاش‌ها: *${job.attempts || 0}*\n` +
+      `ارسال‌شده قبل از خطا: *${job.sentCount || 0}*\n` +
+      `دلیل: ${escapeMarkdown(job.lastError || 'خطای نامشخص')}\n\n` +
+      `برای تلاش مجدد به داشبورد → کارهای ناموفق مراجعه کنید.`;
+    await sendToBale(env.BALE_TOKEN, owner.chatId, msg, null, budget);
+    job.ownerNotified = true;
+    await saveDeliveryJob(env, job.id, job);
+  } catch (err) {
+    if (err && err.isBudgetExhausted) return;
+    if (err && err.recipientPermanent) {
+      job.ownerNotified = true;
+      await saveDeliveryJob(env, job.id, job);
+    }
+    console.error('[OWNER_FAIL_NOTIFY_ERROR]', sanitizeError(err, env));
+  }
+}
+
+async function markJobAttemptFailed(env, owner, job, err, budget, knownShard = null, forcePermanent = false) {
+  const safeMsg = sanitizeError(err, env);
+  job.attempts = (job.attempts || 0) + 1;
+  job.lastError = safeMsg;
+
+  const isPermanent = forcePermanent || Boolean(err && err.permanent && !err.recipientPermanent);
+  if (isPermanent || job.attempts >= CONFIG.MAX_JOB_ATTEMPTS) {
+    job.status = 'failed';
+    job.failedAt = Date.now();
+    job.nextAttemptAt = 0;
+    await saveDeliveryJob(env, job.id, job);
+    await notifyOwnerJobFailedOnce(env, owner, job, budget);
+    if (job.ownerNotified) {
+      await moveJobToFailedQueue(env, job, knownShard);
+    }
+    return 'failed';
+  }
+
+  const retryDelay = (err && Number.isFinite(err.retryAfterMs) && err.retryAfterMs > 0)
+    ? Math.min(err.retryAfterMs, CONFIG.RETRY_MAX_DELAY_MS)
+    : computeRetryDelayMs(job.attempts);
+  job.status = 'pending';
+  job.nextAttemptAt = Date.now() + retryDelay;
+  await saveDeliveryJob(env, job.id, job);
+  return 'retry';
+}
+
+async function finalizeCompletedJob(env, job, knownShard = null) {
+  try {
+    await deleteDeliveryJob(env, job.id);
+  } catch (delErr) {
+    // Ensure next Cron sees status=completed and skips resending
+    job.status = 'completed';
+    await saveDeliveryJob(env, job.id, job).catch(() => {});
+    throw delErr;
+  }
+  await removeDeliveryJobFromList(env, job.id, knownShard);
+}
+
+async function enqueueVideoJob(env, config, owner, channel, channelName, videoInfo) {
+  const videoId = videoInfo.videoId || videoInfo.last_vid;
+  if (!videoId) throw new Error('Missing video ID');
+
+  // Idempotency: never overwrite an existing job (preserves delivery cursor/progress!)
+  const existing = await getDeliveryJob(env, videoId);
+  if (existing) {
+    if (existing.status === 'pending') {
+      await addDeliveryJobToList(env, videoId);
+    }
+    return { job: existing, created: false };
+  }
+
+  const thumbnailUrl = videoInfo.thumbnail || `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`;
+  const captionText = buildVideoCaption(channelName, videoInfo, channel.yt_id);
+  const videoUrl = `https://youtu.be/${videoId}`;
+
   const job = {
-    id: info.last_vid,
-    videoId: info.last_vid,
+    id: videoId,
+    videoId,
     plan: config.plan,
     thumbnailUrl,
     captionText,
     videoUrl,
-    channelName: channel.name,
+    channelName,
     channelId: channel.yt_id,
     status: 'pending',
+    attempts: 0,
+    nextAttemptAt: 0,
+    ownerNotified: false,
+    sentCount: 0,
+    skippedCount: 0,
+    permanentFailedCount: 0,
+    lastError: null,
     createdAt: Date.now()
   };
-  
+
   if (config.plan === 'channel') {
     if (!config.channelDestination) {
       throw new Error('Channel destination not set');
     }
     job.recipients = [config.channelDestination];
     job.mode = 'channel';
-    
   } else if (config.plan === 'friends') {
-    // Don't load all friends into job.recipients
-    // Instead, use cursor-based iteration during processing
     job.mode = 'friends';
-    job.cursor = null; // KV cursor for friend: prefix
-    
+    job.kvCursor = null;
+    job.pageCursor = null;
+    job.pageKeys = null;
+    job.pageIndex = 0;
+    job.pageListComplete = false;
   } else if (config.plan === 'admins') {
-    // Load admin IDs with active sessions
-    const recipients = [];
-    
-    // Include owner if has session
-    const ownerSession = await getAdminSession(env, owner.chatId);
-    if (ownerSession) {
-      recipients.push(owner.chatId);
-    }
-    
-    // Include active admins with sessions
-    const admins = await listAdmins(env);
-    for (const admin of admins) {
-      if (admin.status === 'active') {
-        const session = await getAdminSession(env, admin.chatId);
-        if (session) {
-          recipients.push(admin.chatId);
-        }
-      }
-    }
-    
-    if (recipients.length === 0) {
-      // No active sessions - don't create job
-      return;
-    }
-    
-    job.recipients = recipients;
-    job.cursor = 0;
+    // Paged iteration (never stores an unbounded array of admins in one KV value)
     job.mode = 'admins';
+    job.legacyRecipientsMode = false;
+    job.ownerPhase = 'pending';
+    job.kvCursor = null;
+    job.pageCursor = null;
+    job.pageKeys = null;
+    job.pageIndex = 0;
+    job.pageListComplete = false;
+  } else {
+    throw new Error(`Unsupported plan: ${config.plan}`);
   }
-  
+
   await saveDeliveryJob(env, job.id, job);
   await addDeliveryJobToList(env, job.id);
-  await processDeliveryJob(env, config, owner, job);
+  return { job, created: true };
 }
 
-async function processDeliveryJob(env, config, owner, job) {
-  let subrequestsUsed = 0;
-  
+async function deliverVideo(env, config, owner, channel, info, budget = null) {
+  const { job } = await enqueueVideoJob(env, config, owner, channel, channel.name, info);
+  if (budget) {
+    await processDeliveryJob(env, config, owner, job, budget);
+  }
+  return job;
+}
+
+async function processDeliveryJob(env, config, owner, rawJob, budget, knownShard = null) {
+  const job = normalizeDeliveryJob(rawJob);
+  if (!job) return;
+
   if (job.mode === 'channel') {
-    // Single recipient - channel
-    const recipientId = job.recipients[0];
+    const recipientId = Array.isArray(job.recipients) ? job.recipients[0] : null;
+    if (!recipientId) {
+      await markJobAttemptFailed(env, owner, job, new Error('Channel destination missing'), budget, knownShard, true);
+      return;
+    }
+    if (budget && !budget.canAfford(2)) {
+      return;
+    }
     try {
-      await sendVideoToChannel(env, recipientId, job.thumbnailUrl, job.captionText, job.videoUrl, job.videoId);
-      subrequestsUsed++;
-      job.status = 'completed';
-      await saveDeliveryJob(env, job.id, job);
-      await removeDeliveryJobFromList(env, job.id);
-      await deleteDeliveryJob(env, job.id);
+      await sendVideoToChannel(env, recipientId, job.thumbnailUrl, job.captionText, job.videoUrl, job.videoId, budget);
+      job.sentCount = (job.sentCount || 0) + 1;
+      job.lastError = null;
+      job.attempts = 0;
+      job.nextAttemptAt = 0;
+      await finalizeCompletedJob(env, job, knownShard);
     } catch (e) {
-      console.error('[CHANNEL_DELIVERY_ERROR]', e);
-      // Don't mark as completed - will retry
-      // Notify owner
-      try {
-        await sendToBale(env.BALE_TOKEN, owner.chatId, 
-          `❌ خطا در ارسال به کانال:\n${e.message}\n\nویدیو: ${job.videoUrl}`
-        );
-        subrequestsUsed++;
-      } catch {}
-    }
-    return;
-  }
-  
-  if (job.mode === 'admins') {
-    // Fixed recipients list
-    const batchSize = CONFIG.DELIVERY_BATCH_SIZE;
-    let cursor = job.cursor || 0;
-    
-    while (cursor < job.recipients.length && subrequestsUsed < CONFIG.MAX_SUBREQUESTS) {
-      const recipientId = job.recipients[cursor];
-      
-      try {
-        await sendVideoToUser(env, recipientId, job.thumbnailUrl, job.captionText, job.videoUrl, job.videoId);
-        subrequestsUsed++;
-        cursor++;
-      } catch (e) {
-        console.error(`[DELIVERY] Error to ${recipientId}:`, e);
-        
-        if (e.permanent) {
-          // Remove permanent failures
-          job.recipients = job.recipients.filter(r => r !== recipientId);
-          // Don't advance cursor - next recipient shifts into position
-        } else {
-          // Temporary failure - stop here, retry next invocation
-          break;
-        }
-      }
-      
-      // Save progress every batch
-      if (cursor % batchSize === 0 || cursor >= job.recipients.length) {
-        job.cursor = cursor;
-        job.status = cursor >= job.recipients.length ? 'completed' : 'pending';
+      if (e && e.isBudgetExhausted) {
         await saveDeliveryJob(env, job.id, job);
-      }
-    }
-    
-    if (cursor >= job.recipients.length) {
-      job.status = 'completed';
-      await saveDeliveryJob(env, job.id, job);
-      await removeDeliveryJobFromList(env, job.id);
-      await deleteDeliveryJob(env, job.id);
-    }
-    return;
-  }
-  
-  if (job.mode === 'friends') {
-    // Cursor-based iteration through friend: prefix
-    const batchSize = CONFIG.DELIVERY_BATCH_SIZE;
-    let kvCursor = job.cursor;
-    let processed = 0;
-    
-    while (subrequestsUsed < CONFIG.MAX_SUBREQUESTS) {
-      // Fetch next batch of friends from KV
-      let listResult;
-      try {
-        listResult = await env.YOUTUBE_BALE_DB.list({ 
-          prefix: 'friend:', 
-          cursor: kvCursor || undefined, 
-          limit: batchSize 
-        });
-        subrequestsUsed++;
-      } catch (e) {
-        console.error('[FRIENDS_LIST_ERROR]', e);
-        break;
-      }
-      
-      if (listResult.keys.length === 0) {
-        // No more friends
-        job.status = 'completed';
-        await saveDeliveryJob(env, job.id, job);
-        await removeDeliveryJobFromList(env, job.id);
-        await deleteDeliveryJob(env, job.id);
         return;
       }
-      
-      for (const key of listResult.keys) {
-        if (subrequestsUsed >= CONFIG.MAX_SUBREQUESTS) break;
-        
-        let friend;
-        try {
-          const raw = await env.YOUTUBE_BALE_DB.get(key.name);
-          subrequestsUsed++;
-          if (!raw) continue;
-          friend = JSON.parse(raw);
-        } catch (e) {
-          continue;
+      console.error('[CHANNEL_DELIVERY_ERROR]', sanitizeError(e, env));
+      if (e && e.ambiguous) {
+        job.ambiguousRecipient = { chatId: String(recipientId), at: Date.now() };
+      }
+      // For channel plan, recipient_permanent (e.g. kicked/forbidden/chat not found) is permanent for the job
+      const forcePerm = Boolean(e && (e.permanent || e.recipientPermanent));
+      await markJobAttemptFailed(env, owner, job, e, budget, knownShard, forcePerm);
+    }
+    return;
+  }
+
+  if (job.mode === 'admins') {
+    await processAdminsDeliveryJob(env, owner, job, budget, knownShard);
+    return;
+  }
+
+  if (job.mode === 'friends') {
+    await processFriendsDeliveryJob(env, owner, job, budget, knownShard);
+    return;
+  }
+
+  await markJobAttemptFailed(env, owner, job, new Error(`Unknown job mode: ${job.mode}`), budget, knownShard, true);
+}
+
+async function processAdminsDeliveryJob(env, owner, job, budget, knownShard = null) {
+  // Backward compatibility for legacy jobs that already stored `job.recipients`
+  if (job.legacyRecipientsMode && Array.isArray(job.recipients)) {
+    let cursor = Number.isInteger(job.cursor) && job.cursor >= 0 ? job.cursor : 0;
+    let dirty = false;
+
+    while (cursor < job.recipients.length) {
+      if (budget && !budget.canAfford(2)) {
+        if (dirty) {
+          job.cursor = cursor;
+          await saveDeliveryJob(env, job.id, job);
         }
-        
-        if (!friend.active) continue;
-        
+        return;
+      }
+
+      const recipientId = String(job.recipients[cursor]);
+      const isOwnerRecipient = Boolean(owner && String(owner.chatId) === recipientId);
+      let eligible = false;
+
+      if (isOwnerRecipient) {
+        const ownerSession = await getAdminSession(env, recipientId);
+        eligible = Boolean(ownerSession);
+      } else {
+        const admin = await getAdmin(env, recipientId);
+        if (admin && admin.status === 'active') {
+          const adminSession = await getAdminSession(env, recipientId);
+          eligible = Boolean(adminSession);
+        }
+      }
+
+      if (!eligible) {
+        cursor++;
+        job.skippedCount = (job.skippedCount || 0) + 1;
+        job.cursor = cursor;
+        dirty = true;
+        continue;
+      }
+
+      try {
+        await sendVideoToUser(env, recipientId, job.thumbnailUrl, job.captionText, job.videoUrl, job.videoId, budget);
+        cursor++;
+        job.cursor = cursor;
+        job.sentCount = (job.sentCount || 0) + 1;
+        job.attempts = 0;
+        job.nextAttemptAt = 0;
+        job.lastError = null;
+        job.ambiguousRecipient = null;
+        job.lastProgressAt = Date.now();
+        dirty = false;
+        await saveDeliveryJob(env, job.id, job);
+      } catch (e) {
+        if (e && e.isBudgetExhausted) {
+          job.cursor = cursor;
+          await saveDeliveryJob(env, job.id, job);
+          return;
+        }
+        console.error('[DELIVERY ADMIN ERROR]', sanitizeError(e, env));
+        if (e && e.recipientPermanent) {
+          cursor++;
+          job.cursor = cursor;
+          job.permanentFailedCount = (job.permanentFailedCount || 0) + 1;
+          dirty = false;
+          await saveDeliveryJob(env, job.id, job);
+        } else if (e && e.permanent) {
+          await markJobAttemptFailed(env, owner, job, e, budget, knownShard, true);
+          return;
+        } else {
+          if (e && e.ambiguous) {
+            job.ambiguousRecipient = { chatId: recipientId, at: Date.now() };
+          }
+          job.cursor = cursor;
+          await markJobAttemptFailed(env, owner, job, e, budget, knownShard, false);
+          return;
+        }
+      }
+    }
+
+    await finalizeCompletedJob(env, job, knownShard);
+    return;
+  }
+
+  // Paged admins delivery: Phase 0 (Owner if valid session), Phase 1 (`admin:` KV pages)
+  let dirty = false;
+
+  if (job.ownerPhase !== 'done') {
+    const currentOwner = owner || await getOwner(env);
+    if (!currentOwner || !currentOwner.chatId) {
+      job.ownerPhase = 'done';
+      job.skippedCount = (job.skippedCount || 0) + 1;
+      dirty = true;
+    } else {
+      const ownerId = String(currentOwner.chatId);
+      job.ownerChatId = ownerId;
+      const ownerSession = await getAdminSession(env, ownerId);
+      if (!ownerSession) {
+        job.ownerPhase = 'done';
+        job.skippedCount = (job.skippedCount || 0) + 1;
+        dirty = true;
+      } else {
+        if (budget && !budget.canAfford(2)) {
+          if (dirty) await saveDeliveryJob(env, job.id, job);
+          return;
+        }
         try {
-          await sendVideoToUser(env, friend.chatId, job.thumbnailUrl, job.captionText, job.videoUrl, job.videoId);
-          subrequestsUsed++;
-          processed++;
+          await sendVideoToUser(env, ownerId, job.thumbnailUrl, job.captionText, job.videoUrl, job.videoId, budget);
+          job.ownerPhase = 'done';
+          job.sentCount = (job.sentCount || 0) + 1;
+          job.attempts = 0;
+          job.nextAttemptAt = 0;
+          job.lastError = null;
+          job.ambiguousRecipient = null;
+          job.lastProgressAt = Date.now();
+          dirty = false;
+          await saveDeliveryJob(env, job.id, job);
         } catch (e) {
-          console.error(`[DELIVERY] Error to friend ${friend.chatId}:`, e);
-          if (e.permanent) {
-            // Mark friend as inactive
-            friend.active = false;
-            try {
-              await saveFriend(env, friend.chatId, friend);
-              subrequestsUsed++;
-            } catch {}
-          } else {
-            // Temporary failure - save progress and stop
-            job.cursor = kvCursor;
-            job.status = 'pending';
+          if (e && e.isBudgetExhausted) {
+            if (dirty) await saveDeliveryJob(env, job.id, job);
+            return;
+          }
+          console.error('[DELIVERY OWNER ERROR]', sanitizeError(e, env));
+          if (e && e.recipientPermanent) {
+            job.ownerPhase = 'done';
+            job.permanentFailedCount = (job.permanentFailedCount || 0) + 1;
+            dirty = false;
             await saveDeliveryJob(env, job.id, job);
+          } else if (e && e.permanent) {
+            await markJobAttemptFailed(env, owner, job, e, budget, knownShard, true);
+            return;
+          } else {
+            if (e && e.ambiguous) {
+              job.ambiguousRecipient = { chatId: ownerId, at: Date.now() };
+            }
+            await markJobAttemptFailed(env, owner, job, e, budget, knownShard, false);
             return;
           }
         }
       }
-      
-      kvCursor = listResult.cursor;
-      
-      // Save progress
-      job.cursor = kvCursor;
-      job.status = listResult.list_complete ? 'completed' : 'pending';
-      await saveDeliveryJob(env, job.id, job);
-      
-      if (listResult.list_complete) {
-        await removeDeliveryJobFromList(env, job.id);
-        await deleteDeliveryJob(env, job.id);
+    }
+  }
+
+  let emptyPageLoops = 0;
+  while (true) {
+    if (!Array.isArray(job.pageKeys)) {
+      let pageRes;
+      try {
+        pageRes = await kvListPage(env, 'admin:', job.kvCursor || null, CONFIG.DELIVERY_BATCH_SIZE);
+      } catch (e) {
+        console.error('[ADMINS_LIST_ERROR]', sanitizeError(e, env));
+        await markJobAttemptFailed(env, owner, job, e, budget, knownShard, false);
         return;
       }
+
+      if (pageRes.keys.length === 0) {
+        if (pageRes.list_complete) {
+          await finalizeCompletedJob(env, job, knownShard);
+          return;
+        }
+        job.kvCursor = pageRes.cursor;
+        job.pageKeys = null;
+        job.pageIndex = 0;
+        job.pageListComplete = false;
+        await saveDeliveryJob(env, job.id, job);
+        emptyPageLoops++;
+        if (emptyPageLoops >= CONFIG.MAX_EMPTY_LIST_PAGES) return;
+        continue;
+      }
+
+      job.pageCursor = job.kvCursor || null;
+      job.pageKeys = pageRes.keys.map(k => k.name);
+      job.pageIndex = 0;
+      job.pageListComplete = pageRes.list_complete;
+      job.kvCursor = pageRes.list_complete ? null : pageRes.cursor;
+      dirty = false;
+      await saveDeliveryJob(env, job.id, job);
     }
+
+    while (job.pageIndex < job.pageKeys.length) {
+      if (budget && !budget.canAfford(2)) {
+        if (dirty) await saveDeliveryJob(env, job.id, job);
+        return;
+      }
+
+      const keyName = job.pageKeys[job.pageIndex];
+      const ownerId = job.ownerChatId || (owner && owner.chatId ? String(owner.chatId) : null);
+      if (ownerId && keyName === KV_KEYS.ADMIN(ownerId)) {
+        job.pageIndex++;
+        job.skippedCount = (job.skippedCount || 0) + 1;
+        dirty = true;
+        continue;
+      }
+
+      let admin = null;
+      try {
+        const raw = await env.YOUTUBE_BALE_DB.get(keyName);
+        if (raw) admin = JSON.parse(raw);
+      } catch {
+        admin = null;
+      }
+
+      if (!admin || admin.status !== 'active' || !admin.chatId) {
+        job.pageIndex++;
+        job.skippedCount = (job.skippedCount || 0) + 1;
+        dirty = true;
+        continue;
+      }
+
+      const adminId = String(admin.chatId);
+      if (ownerId && adminId === ownerId) {
+        job.pageIndex++;
+        job.skippedCount = (job.skippedCount || 0) + 1;
+        dirty = true;
+        continue;
+      }
+
+      const session = await getAdminSession(env, adminId);
+      if (!session) {
+        job.pageIndex++;
+        job.skippedCount = (job.skippedCount || 0) + 1;
+        dirty = true;
+        continue;
+      }
+
+      try {
+        await sendVideoToUser(env, adminId, job.thumbnailUrl, job.captionText, job.videoUrl, job.videoId, budget);
+        job.pageIndex++;
+        job.sentCount = (job.sentCount || 0) + 1;
+        job.attempts = 0;
+        job.nextAttemptAt = 0;
+        job.lastError = null;
+        job.ambiguousRecipient = null;
+        job.lastProgressAt = Date.now();
+        dirty = false;
+        await saveDeliveryJob(env, job.id, job);
+      } catch (e) {
+        if (e && e.isBudgetExhausted) {
+          await saveDeliveryJob(env, job.id, job);
+          return;
+        }
+        console.error('[DELIVERY ADMIN ERROR]', sanitizeError(e, env));
+        if (e && e.recipientPermanent) {
+          job.pageIndex++;
+          job.permanentFailedCount = (job.permanentFailedCount || 0) + 1;
+          dirty = false;
+          await saveDeliveryJob(env, job.id, job);
+        } else if (e && e.permanent) {
+          await markJobAttemptFailed(env, owner, job, e, budget, knownShard, true);
+          return;
+        } else {
+          if (e && e.ambiguous) {
+            job.ambiguousRecipient = { key: keyName, chatId: adminId, at: Date.now() };
+          }
+          await markJobAttemptFailed(env, owner, job, e, budget, knownShard, false);
+          return;
+        }
+      }
+    }
+
+    // Current page is genuinely completed only when pageIndex >= pageKeys.length
+    if (job.pageListComplete) {
+      await finalizeCompletedJob(env, job, knownShard);
+      return;
+    }
+
+    job.pageKeys = null;
+    job.pageIndex = 0;
+    job.pageCursor = null;
+    dirty = false;
+    await saveDeliveryJob(env, job.id, job);
   }
 }
 
-async function sendVideoToChannel(env, chatId, thumbnailUrl, captionText, videoUrl, videoId) {
-  // Channel plan: 2 buttons only (Watch + Copy)
+async function processFriendsDeliveryJob(env, owner, job, budget, knownShard = null) {
+  let dirty = false;
+  let emptyPageLoops = 0;
+
+  while (true) {
+    if (!Array.isArray(job.pageKeys)) {
+      let pageRes;
+      try {
+        pageRes = await kvListPage(env, 'friend:', job.kvCursor || null, CONFIG.DELIVERY_BATCH_SIZE);
+      } catch (e) {
+        console.error('[FRIENDS_LIST_ERROR]', sanitizeError(e, env));
+        await markJobAttemptFailed(env, owner, job, e, budget, knownShard, false);
+        return;
+      }
+
+      if (pageRes.keys.length === 0) {
+        if (pageRes.list_complete) {
+          await finalizeCompletedJob(env, job, knownShard);
+          return;
+        }
+        job.kvCursor = pageRes.cursor;
+        job.pageKeys = null;
+        job.pageIndex = 0;
+        job.pageListComplete = false;
+        await saveDeliveryJob(env, job.id, job);
+        emptyPageLoops++;
+        if (emptyPageLoops >= CONFIG.MAX_EMPTY_LIST_PAGES) return;
+        continue;
+      }
+
+      job.pageCursor = job.kvCursor || null;
+      job.pageKeys = pageRes.keys.map(k => k.name);
+      job.pageIndex = 0;
+      job.pageListComplete = pageRes.list_complete;
+      job.kvCursor = pageRes.list_complete ? null : pageRes.cursor;
+      dirty = false;
+      await saveDeliveryJob(env, job.id, job);
+    }
+
+    while (job.pageIndex < job.pageKeys.length) {
+      if (budget && !budget.canAfford(2)) {
+        if (dirty) await saveDeliveryJob(env, job.id, job);
+        return;
+      }
+
+      const keyName = job.pageKeys[job.pageIndex];
+      let friend = null;
+      try {
+        const raw = await env.YOUTUBE_BALE_DB.get(keyName);
+        if (raw) friend = JSON.parse(raw);
+      } catch {
+        friend = null;
+      }
+
+      if (!friend || !friend.active || !friend.chatId) {
+        job.pageIndex++;
+        job.skippedCount = (job.skippedCount || 0) + 1;
+        dirty = true;
+        continue;
+      }
+
+      const friendId = String(friend.chatId);
+      try {
+        await sendVideoToUser(env, friendId, job.thumbnailUrl, job.captionText, job.videoUrl, job.videoId, budget);
+        job.pageIndex++;
+        job.sentCount = (job.sentCount || 0) + 1;
+        job.attempts = 0;
+        job.nextAttemptAt = 0;
+        job.lastError = null;
+        job.ambiguousRecipient = null;
+        job.lastProgressAt = Date.now();
+        dirty = false;
+        await saveDeliveryJob(env, job.id, job);
+      } catch (e) {
+        if (e && e.isBudgetExhausted) {
+          await saveDeliveryJob(env, job.id, job);
+          return;
+        }
+        console.error('[DELIVERY FRIEND ERROR]', sanitizeError(e, env));
+        if (e && e.recipientPermanent) {
+          friend.active = false;
+          try {
+            await saveFriend(env, friendId, friend);
+          } catch (saveErr) {
+            console.error('[FRIEND_DEACTIVATE_ERROR]', sanitizeError(saveErr, env));
+          }
+          job.pageIndex++;
+          job.permanentFailedCount = (job.permanentFailedCount || 0) + 1;
+          dirty = false;
+          await saveDeliveryJob(env, job.id, job);
+        } else if (e && e.permanent) {
+          await markJobAttemptFailed(env, owner, job, e, budget, knownShard, true);
+          return;
+        } else {
+          // Temporary failure: do NOT advance pageIndex; stop so next run resumes at this exact user
+          if (e && e.ambiguous) {
+            job.ambiguousRecipient = { key: keyName, chatId: friendId, at: Date.now() };
+          }
+          await markJobAttemptFailed(env, owner, job, e, budget, knownShard, false);
+          return;
+        }
+      }
+    }
+
+    // Current KV page is only complete once ALL keys in pageKeys have been processed
+    if (job.pageListComplete) {
+      await finalizeCompletedJob(env, job, knownShard);
+      return;
+    }
+
+    job.pageKeys = null;
+    job.pageIndex = 0;
+    job.pageCursor = null;
+    dirty = false;
+    await saveDeliveryJob(env, job.id, job);
+  }
+}
+
+function shouldFallbackToText(photoErr) {
+  if (!photoErr) return false;
+  if (photoErr.isBudgetExhausted) return false;
+  if (photoErr.recipientPermanent) return false;
+  if (photoErr.errorType === 'auth_permanent' || photoErr.errorType === 'rate_limit' || photoErr.errorType === 'temporary') {
+    return false;
+  }
+  return true;
+}
+
+async function sendVideoToChannel(env, chatId, thumbnailUrl, captionText, videoUrl, videoId, budget = null) {
+  // Channel plan: 2 buttons only (Watch + native Copy)
   const keyboard = {
     inline_keyboard: [
       [
@@ -2243,15 +4164,16 @@ async function sendVideoToChannel(env, chatId, thumbnailUrl, captionText, videoU
   };
   
   try {
-    await sendPhotoToBale(env.BALE_TOKEN, chatId, thumbnailUrl, captionText, keyboard);
+    await sendPhotoToBale(env.BALE_TOKEN, chatId, thumbnailUrl, captionText, keyboard, budget);
   } catch (photoErr) {
-    // Fallback to text message
-    await sendToBale(env.BALE_TOKEN, chatId, captionText, keyboard);
+    if (!shouldFallbackToText(photoErr)) throw photoErr;
+    if (budget && !budget.canAfford(1)) throw new BudgetExhaustedError();
+    await sendToBale(env.BALE_TOKEN, chatId, captionText, keyboard, budget);
   }
 }
 
-async function sendVideoToUser(env, chatId, thumbnailUrl, captionText, videoUrl, videoId) {
-  // Friends/Admins plan: 4 buttons
+async function sendVideoToUser(env, chatId, thumbnailUrl, captionText, videoUrl, videoId, budget = null) {
+  // Friends/Admins plan: 4 buttons (Feedback + Watch + native Copy)
   const keyboard = {
     inline_keyboard: [
       [
@@ -2266,10 +4188,11 @@ async function sendVideoToUser(env, chatId, thumbnailUrl, captionText, videoUrl,
   };
   
   try {
-    await sendPhotoToBale(env.BALE_TOKEN, chatId, thumbnailUrl, captionText, keyboard);
+    await sendPhotoToBale(env.BALE_TOKEN, chatId, thumbnailUrl, captionText, keyboard, budget);
   } catch (photoErr) {
-    // Fallback to text message
-    await sendToBale(env.BALE_TOKEN, chatId, captionText, keyboard);
+    if (!shouldFallbackToText(photoErr)) throw photoErr;
+    if (budget && !budget.canAfford(1)) throw new BudgetExhaustedError();
+    await sendToBale(env.BALE_TOKEN, chatId, captionText, keyboard, budget);
   }
 }
 
@@ -2277,38 +4200,43 @@ async function sendVideoToUser(env, chatId, thumbnailUrl, captionText, videoUrl,
 // Callback Query Handler
 // ═══════════════════════════════════════════════════════════════
 async function handleCallbackQuery(env, callbackQuery) {
-  const chatId = callbackQuery.message?.chat?.id ? String(callbackQuery.message.chat.id) : null;
+  const chatId = callbackQuery.message?.chat?.id !== undefined ? String(callbackQuery.message.chat.id) : null;
+  const chatType = callbackQuery.message?.chat?.type;
   const messageId = callbackQuery.message?.message_id;
-  const data = callbackQuery.data || '';
-  const callbackId = callbackQuery.id;
-  const fromId = String(callbackQuery.from?.id || '');
+  const data = typeof callbackQuery.data === 'string' ? callbackQuery.data : '';
+  const callbackId = callbackQuery.id ? String(callbackQuery.id) : null;
+  const fromId = callbackQuery.from?.id !== undefined ? String(callbackQuery.from.id) : '';
   
-  if (!chatId || !messageId) {
+  if (!chatId || !messageId || !callbackId) {
     if (callbackId) {
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId, '❌ خطا');
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ خطا');
     }
     return;
   }
   
   try {
     // ═══ FAST PATH: Feedback (Watched/Dislike) - ZERO KV ═══
-    // Must be processed BEFORE any auth check to avoid KV reads
-    if (data.startsWith('watched:') || data.startsWith('dislike:')) {
+    // Must be processed BEFORE any auth check to avoid KV reads/writes/lists/deletes
+    if (isFeedbackCallbackData(data)) {
       // Security: must be private chat
-      if (callbackQuery.message.chat.type !== 'private') {
-        await answerCallbackQuery(env.BALE_TOKEN, callbackId, '❌ فقط در پیام خصوصی');
+      if (chatType !== 'private') {
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ فقط در پیام خصوصی');
         return;
       }
       
       // Security: user ID must match message chat ID
-      if (fromId !== chatId) {
-        await answerCallbackQuery(env.BALE_TOKEN, callbackId, '❌ دسترسی ندارید');
+      if (!fromId || fromId !== chatId) {
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ دسترسی ندارید');
         return;
       }
       
-      const parts = data.split(':');
-      const action = parts[0];
-      const videoId = parts[1];
+      const colonIdx = data.indexOf(':');
+      const action = data.slice(0, colonIdx);
+      const videoId = data.slice(colonIdx + 1);
+      if (!videoId || !SAFE_ID_RE.test(videoId)) {
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ خطا');
+        return;
+      }
       const status = action === 'watched' ? 'watched' : 'dislike';
       
       // Build status text
@@ -2324,7 +4252,7 @@ async function handleCallbackQuery(env, callbackQuery) {
       
       const newCaption = cleanText + statusText;
       
-      // Build remaining keyboard (URL + Copy only)
+      // Build remaining keyboard (URL + native Copy only)
       const videoUrl = `https://youtu.be/${videoId}`;
       const remainingKeyboard = {
         inline_keyboard: [
@@ -2335,7 +4263,7 @@ async function handleCallbackQuery(env, callbackQuery) {
         ]
       };
       
-      // Detect message type
+      // Detect message type to preserve thumbnail photo
       const isPhotoMessage = !!(callbackQuery.message?.photo || callbackQuery.message?.caption !== undefined);
       
       try {
@@ -2345,210 +4273,305 @@ async function handleCallbackQuery(env, callbackQuery) {
           await editMessage(env.BALE_TOKEN, chatId, messageId, newCaption, remainingKeyboard);
         }
       } catch (editErr) {
-        console.error('[EDIT ERROR]', editErr.message);
+        // Do not log feedback status, user ID, or video ID
+        console.error('[EDIT ERROR]', sanitizeError(editErr, env));
       }
       
-      // NO KV Write - feedback is not stored
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId,
+      // NO KV Read/Write/Delete/List - NO admin notifications
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId,
         status === 'watched' ? '✅ ثبت شد' : '❌ ثبت شد'
       );
       return;
     }
     
-    // ═══ All other callbacks require active admin session ═══
-    const auth = await checkAuth(env, chatId);
+    // ═══ All administrative callbacks: private chat + matching sender + active session ═══
+    if (chatType !== 'private') {
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ فقط در پیام خصوصی مجاز است');
+      return;
+    }
     
-    if (!auth.hasSession) {
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId, '❌ ابتدا وارد شوید');
+    if (!fromId || fromId !== chatId) {
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ دسترسی ندارید');
+      return;
+    }
+    
+    const auth = await checkAuth(env, fromId);
+    
+    if (!auth.hasSession || (auth.role !== 'owner' && auth.role !== 'admin')) {
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ ابتدا وارد شوید');
       return;
     }
     
     // ── Dashboard ──
     if (data === 'dashboard:refresh' || data === 'menu:main') {
       await showDashboard(env, chatId, messageId);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
       
     // ── Status ──
     } else if (data === 'menu:status') {
       await handleStatus(env, chatId, messageId);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
       
     // ── Plan Menu ──
     } else if (data === 'menu:plan') {
       await showPlanMenu(env, chatId, messageId);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
       
     } else if (data.startsWith('plan:')) {
       const newPlan = data.substring(5);
       if (newPlan === 'cancel') {
         await clearUserSession(env, chatId);
         await showPlanMenu(env, chatId, messageId);
-        await answerCallbackQuery(env.BALE_TOKEN, callbackId);
-      } else if (['channel', 'friends', 'admins'].includes(newPlan)) {
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId);
+      } else if (VALID_PLANS.has(newPlan)) {
         await handlePlanChange(env, chatId, newPlan, messageId);
-        await answerCallbackQuery(env.BALE_TOKEN, callbackId);
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId);
       } else {
-        await answerCallbackQuery(env.BALE_TOKEN, callbackId, '❌ پلن نامعتبر');
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ پلن نامعتبر');
       }
       
     // ── Channels List ──
     } else if (data === 'menu:list' || data === 'menu:channels') {
       await showChannelsMenu(env, chatId, 0, messageId);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
       
     } else if (data.startsWith('channels:list:')) {
-      const page = parseInt(data.substring(14));
-      await showChannelsMenu(env, chatId, page, messageId);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId);
+      const page = parseInt(data.substring(14), 10);
+      await showChannelsMenu(env, chatId, Number.isInteger(page) && page >= 0 ? page : 0, messageId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
       
     } else if (data === 'menu:add') {
       await handleAddMode(env, chatId);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId, '📝 آدرس کانال‌ها را ارسال کنید');
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId, '📝 آدرس کانال‌ها را ارسال کنید');
+      
+    } else if (data.startsWith('bulk:status:')) {
+      const jobId = data.substring(12);
+      await showBulkAddStatus(env, chatId, jobId, messageId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
       
     } else if (data.startsWith('channel:confirm_del:')) {
       const ytId = data.substring(20);
-      await handleDeleteChannelConfirm(env, chatId, ytId, messageId);
+      await handleDeleteChannelConfirm(env, chatId, callbackId, ytId, messageId);
       
     } else if (data.startsWith('channel:del:')) {
       const ytId = data.substring(12);
-      await handleDeleteChannel(env, chatId, ytId, messageId);
+      await handleDeleteChannel(env, chatId, callbackId, ytId, messageId);
       
-    // ── Admins Management (Owner only) ──
+    // ── Admins Management (Owner with valid session only) ──
     } else if (data === 'menu:admins') {
       if (auth.role !== 'owner') {
-        await answerCallbackQuery(env.BALE_TOKEN, callbackId, '❌ فقط Owner');
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ فقط Owner');
         return;
       }
       await showAdminsMenu(env, chatId, 0, messageId);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
       
     } else if (data.startsWith('admin:list:')) {
       if (auth.role !== 'owner') {
-        await answerCallbackQuery(env.BALE_TOKEN, callbackId, '❌ فقط Owner');
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ فقط Owner');
         return;
       }
-      const page = parseInt(data.substring(11));
-      await showAdminsMenu(env, chatId, page, messageId);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId);
+      const page = parseInt(data.substring(11), 10);
+      await showAdminsMenu(env, chatId, Number.isInteger(page) && page >= 0 ? page : 0, messageId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
       
     } else if (data === 'admin:requests') {
       if (auth.role !== 'owner') {
-        await answerCallbackQuery(env.BALE_TOKEN, callbackId, '❌ فقط Owner');
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ فقط Owner');
         return;
       }
       await showAdminRequests(env, chatId, 0, messageId);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
       
     } else if (data.startsWith('admin:requests:')) {
       if (auth.role !== 'owner') {
-        await answerCallbackQuery(env.BALE_TOKEN, callbackId, '❌ فقط Owner');
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ فقط Owner');
         return;
       }
-      const page = parseInt(data.substring(15));
-      await showAdminRequests(env, chatId, page, messageId);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId);
+      const page = parseInt(data.substring(15), 10);
+      await showAdminRequests(env, chatId, Number.isInteger(page) && page >= 0 ? page : 0, messageId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
       
     } else if (data.startsWith('admin:approve:') || data.startsWith('admin:reject:') || 
                data.startsWith('admin:confirm_remove:') || data.startsWith('admin:remove:')) {
       if (auth.role !== 'owner') {
-        await answerCallbackQuery(env.BALE_TOKEN, callbackId, '❌ فقط Owner');
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ فقط Owner');
         return;
       }
       const parts = data.split(':');
       const action = parts[1];
       const targetId = parts[2];
-      await handleAdminAction(env, chatId, action, targetId, messageId);
+      await handleAdminAction(env, chatId, callbackId, action, targetId, messageId);
       
     // ── Friends Management ──
     } else if (data === 'menu:friends') {
       await showFriendsMenu(env, chatId, 0, messageId);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
       
     } else if (data.startsWith('friends:list:')) {
-      const page = parseInt(data.substring(13));
-      await showFriendsMenu(env, chatId, page, messageId);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId);
+      const page = parseInt(data.substring(13), 10);
+      await showFriendsMenu(env, chatId, Number.isInteger(page) && page >= 0 ? page : 0, messageId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
+      
+    // ── Failed Jobs Panel ──
+    } else if (data === 'menu:failed_jobs') {
+      await showFailedJobsMenu(env, chatId, 0, messageId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
+      
+    } else if (data.startsWith('jobs:failed:list:')) {
+      const page = parseInt(data.substring(17), 10);
+      await showFailedJobsMenu(env, chatId, Number.isInteger(page) && page >= 0 ? page : 0, messageId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
+      
+    } else if (data.startsWith('jobs:retry:')) {
+      const jobId = data.substring(11);
+      const job = await getDeliveryJob(env, jobId);
+      if (!job) {
+        await removeFromShardQueue(env, QUEUE_NAMES.FAILED, jobId);
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ کار یافت نشد');
+      } else {
+        job.status = 'pending';
+        job.attempts = 0;
+        job.nextAttemptAt = 0;
+        job.ownerNotified = false;
+        job.lastError = null;
+        await saveDeliveryJob(env, jobId, job);
+        await removeFromShardQueue(env, QUEUE_NAMES.FAILED, jobId);
+        await addDeliveryJobToList(env, jobId);
+        await showFailedJobsMenu(env, chatId, 0, messageId);
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, '🔁 در صف تلاش مجدد قرار گرفت');
+      }
+      
+    } else if (data.startsWith('jobs:dismiss:')) {
+      const jobId = data.substring(13);
+      await deleteDeliveryJob(env, jobId);
+      await removeFromShardQueue(env, QUEUE_NAMES.FAILED, jobId);
+      await showFailedJobsMenu(env, chatId, 0, messageId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId, '🗑 حذف شد');
       
     // ── Notification Settings ──
     } else if (data === 'menu:notify') {
       await showNotifyMenu(env, chatId, messageId);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
       
     } else if (data === 'notify:on' || data === 'notify:off') {
       const config = await getConfig(env);
       const enable = data === 'notify:on';
       
       if (config.notificationsEnabled === enable) {
-        await answerCallbackQuery(env.BALE_TOKEN, callbackId, 'ℹ️ بدون تغییر');
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, 'ℹ️ بدون تغییر');
       } else {
         config.notificationsEnabled = enable;
         await saveConfig(env, config);
         await showNotifyMenu(env, chatId, messageId);
-        await answerCallbackQuery(env.BALE_TOKEN, callbackId, enable ? '🔔 روشن شد' : '🔕 خاموش شد');
+        await safeAnswerCallback(env.BALE_TOKEN, callbackId, enable ? '🔔 روشن شد' : '🔕 خاموش شد');
       }
       
-    // ── Backup ──
+    // ── Backup & Restore Status ──
     } else if (data === 'menu:backup') {
       await showBackupMenu(env, chatId, messageId);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
       
     } else if (data === 'backup:create') {
       await handleBackup(env, chatId);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId, '📦 در حال ارسال بکاپ...');
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId, '📦 بکاپ پردازش شد');
+      
+    } else if (data.startsWith('restore:status:')) {
+      const jobId = data.substring(15);
+      await showRestoreStatus(env, chatId, jobId, messageId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
       
     // ── Account ──
     } else if (data === 'menu:account') {
       await showAccountMenu(env, chatId, auth, messageId);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId);
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
       
     } else if (data === 'account:login') {
       await handleLogin(env, chatId, auth);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId, '🔐 رمز را ارسال کنید');
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId, '🔐 رمز را ارسال کنید');
       
     } else if (data === 'account:logout') {
       await handleLogout(env, chatId, auth);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId, '🚪 خارج شدید');
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId, '🚪 خارج شدید');
       
     } else {
-      console.warn('[UNKNOWN CALLBACK]', data);
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId);
+      console.warn('[UNKNOWN CALLBACK]');
+      await safeAnswerCallback(env.BALE_TOKEN, callbackId);
     }
     
   } catch (e) {
-    console.error('[CALLBACK ERROR]', e);
-    try {
-      await answerCallbackQuery(env.BALE_TOKEN, callbackId, '❌ خطا');
-    } catch {
-      // ignore
-    }
+    console.error('[CALLBACK ERROR]', sanitizeError(e, env));
+    await safeAnswerCallback(env.BALE_TOKEN, callbackId, '❌ خطا');
   }
 }
 
 // ═══════════════════════════════════════════════════════════════
 // YouTube Functions
 // ═══════════════════════════════════════════════════════════════
-async function resolveChannelId(input) {
-  if (/^UC[a-zA-Z0-9_-]{22}$/.test(input)) return input;
+function decodeXmlEntities(text) {
+  if (!text) return '';
+  const named = {
+    amp: '&',
+    lt: '<',
+    gt: '>',
+    quot: '"',
+    apos: "'",
+    nbsp: ' '
+  };
+  return String(text).replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos|nbsp);/g, (match, entity) => {
+    if (entity.startsWith('#x') || entity.startsWith('#X')) {
+      const code = parseInt(entity.slice(2), 16);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10FFFF ? String.fromCodePoint(code) : match;
+    }
+    if (entity.startsWith('#')) {
+      const code = parseInt(entity.slice(1), 10);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10FFFF ? String.fromCodePoint(code) : match;
+    }
+    return Object.prototype.hasOwnProperty.call(named, entity) ? named[entity] : match;
+  });
+}
+
+function cleanXmlText(raw) {
+  if (!raw) return '';
+  const unwrapped = String(raw).replace(/^<!\[CDATA\[([\s\S]*?)\]\]>$/, '$1').trim();
+  return decodeXmlEntities(unwrapped);
+}
+
+// Escapes Bale Markdown control characters only (*, _, `, [, ], \) without corrupting Persian/English text
+function escapeMarkdown(text) {
+  if (text === null || text === undefined) return '';
+  return String(text).replace(/([\\*_`[\]])/g, '\\$1');
+}
+
+function truncateText(text, maxLen) {
+  const str = String(text || '');
+  if (str.length <= maxLen) return str;
+  return str.slice(0, Math.max(0, maxLen - 1)).trimEnd() + '…';
+}
+
+async function resolveChannelId(input, budget = null) {
+  const trimmed = String(input || '').trim();
+  if (YT_CHANNEL_ID_RE.test(trimmed)) return trimmed;
   
-  let url = input;
+  let url = trimmed;
   if (url.startsWith('@')) url = `https://www.youtube.com/${url}`;
-  else if (!url.startsWith('http')) url = `https://www.youtube.com/${url}`;
+  else if (!url.startsWith('http://') && !url.startsWith('https://')) url = `https://www.youtube.com/${url}`;
   
-  const channelMatch = url.match(/\/channel\/(UC[a-zA-Z0-9_-]{22})\//);
+  const channelMatch = url.match(/\/channel\/(UC[a-zA-Z0-9_-]{22})(?:[/?#]|$)/);
   if (channelMatch) return channelMatch[1];
   
-  const res = await fetchWithTimeout(url, {
+  const res = await fetchWithBudget(url, {
     headers: {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
       'Accept-Language': 'en-US,en;q=0.9'
     },
     redirect: 'follow'
-  });
+  }, CONFIG.FETCH_TIMEOUT, budget);
   
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   
-  const finalUrl = res.url;
-  const finalMatch = finalUrl.match(/\/channel\/(UC[a-zA-Z0-9_-]{22})\//);
+  const finalUrl = res._finalUrl || res.url || '';
+  const finalMatch = finalUrl.match(/\/channel\/(UC[a-zA-Z0-9_-]{22})(?:[/?#]|$)/);
   if (finalMatch) return finalMatch[1];
   
   const html = await res.text();
@@ -2570,76 +4593,119 @@ async function resolveChannelId(input) {
   throw new Error('آیدی کانال یافت نشد');
 }
 
-async function fetchChannelInfo(channelId) {
-  const rssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`;
-  const res = await fetchWithTimeout(rssUrl);
+function parseDurationFromEntry(entry) {
+  const ytDurationMatch = entry.match(/<yt:duration\b[^>]*\bseconds=["'](\d+)["'][^>]*\/?>/i);
+  if (ytDurationMatch) {
+    const secs = parseInt(ytDurationMatch[1], 10);
+    return Number.isFinite(secs) && secs >= 0 ? secs : null;
+  }
+  const mediaContentMatch = entry.match(/<media:content\b[^>]*\bduration=["'](\d+)["'][^>]*\/?>/i);
+  if (mediaContentMatch) {
+    const secs = parseInt(mediaContentMatch[1], 10);
+    return Number.isFinite(secs) && secs >= 0 ? secs : null;
+  }
+  return null;
+}
+
+async function fetchChannelInfo(channelId, budget = null) {
+  const rssUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`;
+  const res = await fetchWithBudget(rssUrl, { redirect: 'follow' }, CONFIG.FETCH_TIMEOUT, budget);
   
   if (!res.ok) throw new Error(`RSS HTTP ${res.status}`);
   
   const xml = await res.text();
-  const nameMatch = xml.match(/<name>(.*?)<\/name>/);
-  const name = nameMatch ? nameMatch[1] : 'نامشخص';
+  const feedHeader = xml.split(/<entry\b/i)[0] || xml;
+  const nameMatch = feedHeader.match(/<author\b[^>]*>[\s\S]*?<name>([\s\S]*?)<\/name>/i)
+    || feedHeader.match(/<name>([\s\S]*?)<\/name>/i)
+    || feedHeader.match(/<title>([\s\S]*?)<\/title>/i);
+  const name = nameMatch ? (cleanXmlText(nameMatch[1]) || 'نامشخص') : 'نامشخص';
   
   const entries = [];
-  const entryRe = /<entry>([\s\S]*?)<\/entry>/g;
+  const entryRe = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
   let match;
   
   while ((match = entryRe.exec(xml)) !== null) {
     const entry = match[1];
-    const videoId = entry.match(/<yt:videoId>(.*?)<\/yt:videoId>/)?.[1];
-    const title = entry.match(/<title>(.*?)<\/title>/)?.[1] || '';
-    const published = entry.match(/<published>(.*?)<\/published>/)?.[1] || '';
-    const publishedTs = published ? Date.parse(published) : 0;
-    const thumbnailMatch = entry.match(/<media:thumbnail url="(.*?)"/);
-    const thumbnail = thumbnailMatch ? thumbnailMatch[1] : null;
-    const durationMatch = entry.match(/yt:duration="(\d+)"/);
-    const duration = durationMatch ? parseInt(durationMatch[1]) : null;
+    const videoIdRaw = entry.match(/<yt:videoId>([\s\S]*?)<\/yt:videoId>/i)?.[1];
+    const videoId = videoIdRaw ? cleanXmlText(videoIdRaw) : null;
+    if (!videoId) continue;
+
+    const titleRaw = entry.match(/<title>([\s\S]*?)<\/title>/i)?.[1]
+      || entry.match(/<media:title>([\s\S]*?)<\/media:title>/i)?.[1]
+      || '';
+    const title = cleanXmlText(titleRaw);
+
+    const publishedRaw = entry.match(/<published>([\s\S]*?)<\/published>/i)?.[1] || '';
+    const published = cleanXmlText(publishedRaw);
+    const parsedTs = published ? Date.parse(published) : 0;
+    const publishedTs = Number.isFinite(parsedTs) ? parsedTs : 0;
+
+    const thumbnailRaw = entry.match(/<media:thumbnail\b[^>]*\burl=["'](.*?)["']/i)?.[1] || null;
+    const thumbnail = thumbnailRaw ? decodeXmlEntities(thumbnailRaw) : null;
+
+    const duration = parseDurationFromEntry(entry);
     
-    if (videoId) {
-      entries.push({ videoId, title, published, publishedTs, thumbnail, duration });
-    }
+    entries.push({ videoId, title, published, publishedTs, thumbnail, duration });
   }
   
-  entries.sort((a, b) => b.publishedTs - a.publishedTs);
-  const latest = entries[0] || null;
+  // Sort oldest-to-newest for ordered processing
+  entries.sort((a, b) => {
+    if (a.publishedTs !== b.publishedTs) return a.publishedTs - b.publishedTs;
+    return String(a.videoId).localeCompare(String(b.videoId));
+  });
+  const latest = entries.length > 0 ? entries[entries.length - 1] : null;
   
   return {
     name,
+    entries,
     last_vid: latest?.videoId || null,
     title: latest?.title || null,
     published: latest?.published || null,
     publishedTs: latest?.publishedTs || 0,
     thumbnail: latest?.thumbnail || null,
-    duration: latest?.duration || null
+    duration: latest?.duration ?? null
   };
 }
 
 function buildVideoCaption(channelName, videoInfo, channelId) {
-  const { title, published, last_vid, duration } = videoInfo;
+  const videoId = videoInfo.videoId || videoInfo.last_vid;
+  const { title, published, duration } = videoInfo;
   
-  const dateStr = published ? new Date(published).toLocaleDateString('fa-IR', {
-    year: 'numeric', month: 'long', day: 'numeric'
-  }) : '';
+  const parsedDate = published ? Date.parse(published) : NaN;
+  const dateStr = Number.isFinite(parsedDate)
+    ? new Date(parsedDate).toLocaleDateString('fa-IR', {
+      year: 'numeric', month: 'long', day: 'numeric'
+    })
+    : '';
   
-  const durationStr = duration ? formatDuration(duration) : '';
+  const durationStr = (typeof duration === 'number' && Number.isFinite(duration) && duration > 0)
+    ? formatDuration(duration)
+    : '';
+  
+  const safeChannelName = escapeMarkdown(truncateText(channelName || 'نامشخص', CONFIG.MAX_CAPTION_CHANNEL_LEN));
+  const safeTitle = escapeMarkdown(truncateText(title || 'بدون عنوان', CONFIG.MAX_CAPTION_TITLE_LEN));
   
   return [
     '🎬 *ویدیو جدید در یوتیوب*',
     '━━━━━━━━━━━━━━━━━━━━',
-    `📺 کانال: *${channelName}*`,
-    `🎥 عنوان: *${title || 'بدون عنوان'}*`,
+    `📺 کانال: *${safeChannelName}*`,
+    `🎥 عنوان: *${safeTitle}*`,
     dateStr ? `📅 انتشار: ${dateStr}` : null,
     durationStr ? `⏱ مدت: ${durationStr}` : null,
     '',
-    `🔗 https://youtu.be/${last_vid}`,
+    `🔗 https://youtu.be/${videoId}`,
     `👤 https://youtube.com/channel/${channelId}`,
   ].filter(Boolean).join('\n');
 }
 
 function formatDuration(seconds) {
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const s = seconds % 60;
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) {
+    return '';
+  }
+  const totalSeconds = Math.floor(seconds);
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
+  const s = totalSeconds % 60;
   
   if (h > 0) {
     return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
@@ -2648,9 +4714,70 @@ function formatDuration(seconds) {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// Bale API Functions
+// Bale API Functions (Centralized Budget + Error Classification)
 // ═══════════════════════════════════════════════════════════════
-async function sendToBale(token, chatId, text, keyboard = null) {
+function classifyBaleError(httpStatus, data = {}, fallbackMsg = 'Request failed') {
+  const description = typeof data?.description === 'string' && data.description.trim()
+    ? data.description.trim()
+    : fallbackMsg;
+  const err = new Error(description);
+  err.description = description;
+  err.httpStatus = httpStatus;
+
+  const isRecipientPermanent =
+    /chat not found|user not found|forbidden|blocked|deactivated|invalid chat|bot was kicked|user is deleted|peer_id_invalid/i.test(description)
+    || (httpStatus === 403 && !/unauthorized|invalid token/i.test(description));
+
+  if (isRecipientPermanent) {
+    err.errorType = 'recipient_permanent';
+    err.permanent = true;
+    err.recipientPermanent = true;
+    return err;
+  }
+
+  if (httpStatus === 401 || /unauthorized|invalid token/i.test(description)) {
+    err.errorType = 'auth_permanent';
+    err.permanent = true;
+    err.recipientPermanent = false;
+    return err;
+  }
+
+  if (httpStatus === 429 || /too many requests|retry after/i.test(description)) {
+    err.errorType = 'rate_limit';
+    err.permanent = false;
+    err.temporary = true;
+    const retryAfterSec = Number(data?.parameters?.retry_after);
+    if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+      err.retryAfterMs = retryAfterSec * 1000;
+    }
+    return err;
+  }
+
+  if (httpStatus === 400 || /can't parse entities|message is too long|wrong type of web page|failed to get http url content/i.test(description)) {
+    err.errorType = 'payload_permanent';
+    err.permanent = true;
+    err.recipientPermanent = false;
+    return err;
+  }
+
+  err.errorType = 'temporary';
+  err.permanent = false;
+  err.temporary = true;
+  return err;
+}
+
+async function safeAnswerCallback(token, callbackQueryId, text = null) {
+  if (!callbackQueryId) return false;
+  try {
+    await answerCallbackQuery(token, callbackQueryId, text);
+    return true;
+  } catch (err) {
+    console.error('[ANSWER_CALLBACK_ERROR]', sanitizeError(err, { BALE_TOKEN: token }));
+    return false;
+  }
+}
+
+async function sendToBale(token, chatId, text, keyboard = null, budget = null) {
   const url = `https://tapi.bale.ai/bot${token}/sendMessage`;
   const body = {
     chat_id: chatId,
@@ -2662,24 +4789,22 @@ async function sendToBale(token, chatId, text, keyboard = null) {
     body.reply_markup = keyboard;
   }
   
-  const res = await fetchWithTimeout(url, {
+  const res = await fetchWithBudget(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
-  });
+  }, CONFIG.FETCH_TIMEOUT, budget);
   
   const data = await res.json().catch(() => ({}));
   
   if (!res.ok || !data.ok) {
-    const err = new Error(data.description || 'Send failed');
-    err.permanent = /chat not found|user not found|forbidden|blocked|invalid chat/i.test(data.description || '');
-    throw err;
+    throw classifyBaleError(res.status, data, 'Send failed');
   }
   
   return true;
 }
 
-async function sendPhotoToBale(token, chatId, photoUrl, caption, keyboard = null) {
+async function sendPhotoToBale(token, chatId, photoUrl, caption, keyboard = null, budget = null) {
   const url = `https://tapi.bale.ai/bot${token}/sendPhoto`;
   const body = {
     chat_id: chatId,
@@ -2692,24 +4817,22 @@ async function sendPhotoToBale(token, chatId, photoUrl, caption, keyboard = null
     body.reply_markup = keyboard;
   }
   
-  const res = await fetchWithTimeout(url, {
+  const res = await fetchWithBudget(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
-  });
+  }, CONFIG.FETCH_TIMEOUT, budget);
   
   const data = await res.json().catch(() => ({}));
   
   if (!res.ok || !data.ok) {
-    const err = new Error(data.description || 'Photo Send Failed');
-    err.permanent = /chat not found|user not found|forbidden|blocked|invalid chat/i.test(data.description || '');
-    throw err;
+    throw classifyBaleError(res.status, data, 'Photo Send Failed');
   }
   
   return true;
 }
 
-async function editMessage(token, chatId, messageId, text, keyboard = null) {
+async function editMessage(token, chatId, messageId, text, keyboard = null, budget = null) {
   const url = `https://tapi.bale.ai/bot${token}/editMessageText`;
   const body = {
     chat_id: chatId,
@@ -2722,11 +4845,11 @@ async function editMessage(token, chatId, messageId, text, keyboard = null) {
     body.reply_markup = keyboard;
   }
   
-  const res = await fetchWithTimeout(url, {
+  const res = await fetchWithBudget(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
-  });
+  }, CONFIG.FETCH_TIMEOUT, budget);
   
   const data = await res.json().catch(() => ({}));
   
@@ -2734,13 +4857,13 @@ async function editMessage(token, chatId, messageId, text, keyboard = null) {
     if (data.description?.includes('message is not modified')) {
       return true;
     }
-    throw new Error(data.description || 'Edit Failed');
+    throw classifyBaleError(res.status, data, 'Edit Failed');
   }
   
   return true;
 }
 
-async function editMessageCaption(token, chatId, messageId, caption, keyboard = null) {
+async function editMessageCaption(token, chatId, messageId, caption, keyboard = null, budget = null) {
   const url = `https://tapi.bale.ai/bot${token}/editMessageCaption`;
   const body = {
     chat_id: chatId,
@@ -2753,11 +4876,11 @@ async function editMessageCaption(token, chatId, messageId, caption, keyboard = 
     body.reply_markup = keyboard;
   }
   
-  const res = await fetchWithTimeout(url, {
+  const res = await fetchWithBudget(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
-  });
+  }, CONFIG.FETCH_TIMEOUT, budget);
   
   const data = await res.json().catch(() => ({}));
   
@@ -2765,13 +4888,13 @@ async function editMessageCaption(token, chatId, messageId, caption, keyboard = 
     if (data.description?.includes('message is not modified')) {
       return true;
     }
-    throw new Error(data.description || 'Edit Caption Failed');
+    throw classifyBaleError(res.status, data, 'Edit Caption Failed');
   }
   
   return true;
 }
 
-async function answerCallbackQuery(token, callbackQueryId, text = null) {
+async function answerCallbackQuery(token, callbackQueryId, text = null, budget = null) {
   const url = `https://tapi.bale.ai/bot${token}/answerCallbackQuery`;
   const body = { callback_query_id: callbackQueryId };
   
@@ -2779,80 +4902,168 @@ async function answerCallbackQuery(token, callbackQueryId, text = null) {
     body.text = text;
   }
   
-  const res = await fetchWithTimeout(url, {
+  const res = await fetchWithBudget(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
-  });
+  }, CONFIG.FETCH_TIMEOUT, budget);
   
   const data = await res.json().catch(() => ({}));
   
   if (!res.ok || !data.ok) {
-    console.error('[ANSWER_CALLBACK_ERROR]', data.description || 'Failed');
+    console.error('[ANSWER_CALLBACK_ERROR]', sanitizeError(data.description || 'Failed', { BALE_TOKEN: token }));
   }
   
   return true;
 }
 
-async function getMe(token) {
+async function getMe(token, budget = null) {
   const url = `https://tapi.bale.ai/bot${token}/getMe`;
-  const res = await fetchWithTimeout(url);
+  const res = await fetchWithBudget(url, {}, CONFIG.FETCH_TIMEOUT, budget);
   const data = await res.json().catch(() => ({}));
   
   if (!res.ok || !data.ok) {
-    throw new Error(data.description || 'Failed to get bot info');
+    throw classifyBaleError(res.status, data, 'Failed to get bot info');
   }
   
   return data.result;
 }
 
-async function getChat(token, chatId) {
+async function getChat(token, chatId, budget = null) {
   const url = `https://tapi.bale.ai/bot${token}/getChat?chat_id=${encodeURIComponent(chatId)}`;
-  const res = await fetchWithTimeout(url);
+  const res = await fetchWithBudget(url, {}, CONFIG.FETCH_TIMEOUT, budget);
   const data = await res.json().catch(() => ({}));
   
   if (!res.ok || !data.ok) {
-    const err = new Error(data.description || 'Failed to get chat info');
-    err.description = data.description;
-    throw err;
+    throw classifyBaleError(res.status, data, 'Failed to get chat info');
   }
   
   return data.result;
 }
 
-async function getChatMember(token, chatId, userId) {
-  const url = `https://tapi.bale.ai/bot${token}/getChatMember?chat_id=${encodeURIComponent(chatId)}&user_id=${userId}`;
-  const res = await fetchWithTimeout(url);
+async function getChatMember(token, chatId, userId, budget = null) {
+  const url = `https://tapi.bale.ai/bot${token}/getChatMember?chat_id=${encodeURIComponent(chatId)}&user_id=${encodeURIComponent(userId)}`;
+  const res = await fetchWithBudget(url, {}, CONFIG.FETCH_TIMEOUT, budget);
   const data = await res.json().catch(() => ({}));
   
   if (!res.ok || !data.ok) {
-    const err = new Error(data.description || 'Failed to get chat member info');
-    err.description = data.description;
-    throw err;
+    throw classifyBaleError(res.status, data, 'Failed to get chat member info');
   }
   
   return data.result;
 }
 
-async function getWebhookInfo(token) {
+async function getWebhookInfo(token, budget = null) {
   const url = `https://tapi.bale.ai/bot${token}/getWebhookInfo`;
-  const res = await fetchWithTimeout(url);
+  const res = await fetchWithBudget(url, {}, CONFIG.FETCH_TIMEOUT, budget);
   const data = await res.json().catch(() => ({}));
   
   if (!res.ok || !data.ok) {
-    throw new Error(data.description || 'Failed to get webhook info');
+    throw classifyBaleError(res.status, data, 'Failed to get webhook info');
   }
   
   return data.result;
+}
+
+// Centralized external request wrapper:
+// - Enforces shared Execution Budget when provided (Cron / bulk ops)
+// - Tracks redirect chains manually so EVERY hop counts against the budget
+// - Enforces Cloudflare Workers concurrency ceiling
+// - Marks network/timeout failures as ambiguous + temporary
+async function fetchWithBudget(url, options = {}, timeout = CONFIG.FETCH_TIMEOUT, budget = null, maxRedirects = CONFIG.MAX_REDIRECTS) {
+  const followRedirects = options.redirect !== 'manual';
+  let currentUrl = url;
+  let currentOptions = { ...options, redirect: 'manual' };
+  let hops = 0;
+
+  while (true) {
+    if (budget) {
+      budget.consume(1);
+      if (budget.inFlight >= budget.maxConcurrent) {
+        const err = new Error('Concurrent external request limit reached');
+        err.temporary = true;
+        throw err;
+      }
+      budget.inFlight++;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    let res;
+
+    try {
+      res = await fetch(currentUrl, { ...currentOptions, signal: controller.signal });
+    } catch (fetchErr) {
+      const err = new Error(fetchErr?.name === 'AbortError' ? 'Request timeout' : (fetchErr?.message || 'Network error'));
+      err.name = fetchErr?.name || 'Error';
+      err.errorType = 'temporary';
+      err.permanent = false;
+      err.temporary = true;
+      err.ambiguous = true;
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      if (budget) {
+        budget.inFlight = Math.max(0, budget.inFlight - 1);
+      }
+    }
+
+    const isRedirect = res.status === 301 || res.status === 302 || res.status === 303 || res.status === 307 || res.status === 308;
+    const location = isRedirect && res.headers && typeof res.headers.get === 'function'
+      ? res.headers.get('location')
+      : null;
+
+    if (followRedirects && isRedirect && location) {
+      if (hops >= maxRedirects) {
+        const err = new Error('Too many redirects');
+        err.temporary = false;
+        throw err;
+      }
+      let nextUrl;
+      let prevOrigin;
+      let nextOrigin;
+      try {
+        const parsedPrev = new URL(currentUrl);
+        const parsedNext = new URL(location, currentUrl);
+        prevOrigin = parsedPrev.origin;
+        nextOrigin = parsedNext.origin;
+        nextUrl = parsedNext.toString();
+      } catch {
+        const err = new Error('Invalid redirect URL');
+        err.permanent = true;
+        throw err;
+      }
+
+      const nextHeaders = currentOptions.headers ? { ...currentOptions.headers } : undefined;
+      if (nextHeaders && prevOrigin !== nextOrigin) {
+        for (const h of Object.keys(nextHeaders)) {
+          if (/^authorization|cookie$/i.test(h)) delete nextHeaders[h];
+        }
+      }
+
+      const method = String(currentOptions.method || 'GET').toUpperCase();
+      const switchToGet = res.status === 303 || ((res.status === 301 || res.status === 302) && method === 'POST');
+      currentOptions = {
+        ...currentOptions,
+        headers: nextHeaders,
+        method: switchToGet ? 'GET' : method,
+        body: switchToGet ? undefined : currentOptions.body,
+        redirect: 'manual'
+      };
+      currentUrl = nextUrl;
+      hops++;
+      continue;
+    }
+
+    try {
+      Object.defineProperty(res, '_finalUrl', { value: currentUrl, enumerable: false, configurable: true });
+    } catch {
+      // ignore if response is frozen
+    }
+    return res;
+  }
 }
 
 async function fetchWithTimeout(url, options = {}, timeout = CONFIG.FETCH_TIMEOUT) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
-  
-  try {
-    return await fetch(url, { ...options, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
+  return await fetchWithBudget(url, options, timeout, null);
 }
