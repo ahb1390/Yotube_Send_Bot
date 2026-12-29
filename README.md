@@ -73,7 +73,7 @@ Yotube_Send_Bot یک ربات متن‌باز است که کانال‌های ی
 
 ### نصب خودکار
 
-برای راه‌اندازی بدون ساخت دستی Worker، KV، Secretها، Cron و Webhook، [راهنمای نصب‌کننده خودکار Cloudflare Pages](installer/README.md) را ببینید. این ابزار از OAuth برای ورود Cloudflare و یک Worker پردازشگر با Durable Object برای ادامه نصب و نگهداری گزارش مرحله‌ای استفاده می‌کند. کد اجرایی ربات تغییر نمی‌کند.
+برای نصب خودکار از [نصاب GitHub Pages](https://ahb1390.github.io/Yotube_Send_Bot/) استفاده کنید. راهنمای استقرار سایت و تنها Worker پردازشگر در [docs/README.md](docs/README.md) قرار دارد. نصب‌کننده به Cloudflare Pages، OAuth یا Durable Objects نیاز ندارد و کد اجرایی ربات را تغییر نمی‌دهد.
 
 ### Owner و مدیران
 
@@ -197,20 +197,21 @@ Owner می‌تواند در بخش «کارهای ناموفق و نیازمن�
 ~~~text
 Yotube_Send_Bot/
 ├── worker.js
-├── installer/
-│   ├── functions/
-│   ├── public/
-│   ├── wrangler.toml
-│   └── README.md
-├── installer-jobs/
+├── installer-proxy/
 │   ├── worker.js
 │   └── wrangler.toml
+├── docs/
+│   ├── index.html
+│   ├── app.js
+│   ├── styles.css
+│   ├── config.js
+│   └── README.md
 ├── README.md
 ├── INSTALL.md
 └── LICENSE
 ~~~
 
-خود ربات همچنان یک Worker مستقل و بدون مرحله Build است. نصب‌کننده خودکار، جدا از ربات، از Cloudflare Pages Functions و یک Worker پردازشگر با Durable Object استفاده می‌کند؛ استقرار این دو بخش به Wrangler و تنظیمات شرح‌داده‌شده در `installer/README.md` نیاز دارد.
+ربات اصلی یک Worker مستقل است. سایت نصب از پوشه `docs/` روی GitHub Pages میزبانی می‌شود؛ تنها سرویس پردازش، Worker موجود در `installer-proxy/` است که با Wrangler مستقیماً Deploy می‌شود.
 
 ## حریم خصوصی و امنیت
 

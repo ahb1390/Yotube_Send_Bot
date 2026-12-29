@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#0e9fb7">
+  <meta name="description" content="نصب خودکار ربات YouTube Send Bot روی حساب Cloudflare خودتان">
+  <title>Yotube Send Bot — نصب خودکار</title>
+  <link rel="icon" type="image/svg+xml" href="./logo.svg">
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./config.js"></script>
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <main class="wrap">
+    <header class="topbar">
+      <a class="brand" href="./" aria-label="Yotube Send Bot Installer">
+        <span class="brand-logo"><img src="./logo.svg" alt="" width="34" height="34"></span>
+        <span class="brand-copy"><strong>Yotube Send Bot <b>INSTALL</b></strong><small>نصب‌کننده خودکار</small></span>
+      </a>
+      <a class="source-link" href="https://github.com/ahb1390/Yotube_Send_Bot" target="_blank" rel="noopener noreferrer">
+        <span>کد منبع</span><span aria-hidden="true">↗</span>
+      </a>
+    </header>
+
+    <section class="hero">
+      <div class="hero-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M5 21h14"/></svg>
+      </div>
+      <div class="hero-copy">
+        <div class="eyebrow"><span class="eyebrow-dot"></span> نصب مستقیم روی حساب خودت</div>
+        <h1>رباتت را خودکار راه‌اندازی کن</h1>
+        <p>یک توکن موقت Cloudflare بساز، آن را اینجا وارد کن و نصب ربات را به خودش بسپار.</p>
+        <div class="chips">
+          <span class="chip"><i></i> Cloudflare Workers</span>
+          <span class="chip">KV خودکار</span>
+          <span class="chip">Webhook خودکار</span>
+          <span class="chip">بدون اتصال GitHub به Cloudflare</span>
+        </div>
+      </div>
+    </section>
+
+    <div class="service-status" id="service-status" role="status" aria-live="polite">
+      <span class="service-dot" id="service-dot"></span>
+      <span id="service-status-text">در حال بررسی سرویس نصب…</span>
+    </div>
+
+    <section class="entry-grid">
+      <article class="entry-card entry-main">
+        <div class="entry-icon token-icon" aria-hidden="true">⌑</div>
+        <div class="entry-kicker">مرحله ۰۱ · اطلاعات نصب</div>
+        <h2>توکن‌ها را وارد کن</h2>
+        <p class="entry-sub">توکن Cloudflare فقط برای ساخت Worker و KV استفاده می‌شود. Account ID اختیاری است.</p>
+
+        <form id="installer-form" autocomplete="off">
+          <div class="field">
+            <label for="cloudflare-token">Cloudflare API Token</label>
+            <div class="input-with-action">
+              <input id="cloudflare-token" type="password" placeholder="توکن ساخته‌شده در Cloudflare" autocomplete="off" spellcheck="false" required>
+              <button type="button" class="show-button" id="show-token" aria-label="نمایش توکن">نمایش</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="account-id">Account ID <span class="optional">اختیاری</span></label>
+            <input id="account-id" type="text" inputmode="text" placeholder="خالی بگذار تا خودکار شناسایی شود" maxlength="32" autocomplete="off" spellcheck="false">
+            <small>اگر فقط یک حساب در دسترس توکن باشد، خودش انتخاب می‌شود. برای چند حساب می‌توانی یکی را از فهرست انتخاب کنی.</small>
+          </div>
+
+          <div id="account-choice-wrap" class="field hidden">
+            <label for="account-choice">انتخاب حساب Cloudflare</label>
+            <select id="account-choice"></select>
+          </div>
+
+          <div class="field">
+            <label for="bale-token">توکن ربات بله</label>
+            <input id="bale-token" type="password" placeholder="توکن دریافتی از بله" autocomplete="off" spellcheck="false" required>
+          </div>
+
+          <div class="field">
+            <label for="admin-pass">رمز مدیر اصلی</label>
+            <input id="admin-pass" type="password" placeholder="حداقل ۱۰ نویسه" autocomplete="new-password" minlength="10" maxlength="128" required>
+            <small>این رمز پس از نصب برای ثبت Owner ربات در گفت‌وگوی خصوصی بله لازم است.</small>
+          </div>
+
+          <div class="security-note">
+            <span class="note-icon">!</span>
+            <div>
+              <strong>نکته امنیتی</strong>
+              <p>توکن Cloudflare در مرورگر ذخیره نمی‌شود و به Worker نهایی منتقل نمی‌شود. فقط از این صفحه روی دامنه اصلی GitHub Pages استفاده کن. پس از نصب می‌توانی توکن موقت را از Cloudflare لغو کنی.</p>
+            </div>
+          </div>
+
+          <button class="btn btn-primary btn-block" id="install-button" type="submit" disabled>
+            <span id="install-spinner" class="spinner hidden"></span>
+            <span id="install-label">شروع نصب خودکار</span>
+            <span aria-hidden="true">↗</span>
+          </button>
+          <div id="form-message" class="message hidden" role="status" aria-live="polite"></div>
+        </form>
+      </article>
+
+      <article class="entry-card entry-token">
+        <div class="entry-icon cloud-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M6.5 18.5h11.3a3.7 3.7 0 0 0 .1-7.4 5.9 5.9 0 0 0-11.2-1.6 4.5 4.5 0 0 0-.2 9Z"/></svg>
+        </div>
+        <div class="entry-kicker">مرحله ۰۰ · ساخت توکن</div>
+        <h2>هنوز توکن نداری؟</h2>
+        <p class="entry-sub">با دکمه زیر صفحه رسمی ساخت توکن Cloudflare باز می‌شود و دسترسی‌های لازم از قبل انتخاب شده‌اند.</p>
+
+        <div class="permission-box">
+          <strong>دسترسی‌های موردنیاز</strong>
+          <ul>
+            <li><span>✓</span><div><b>Workers Scripts · Edit</b><small>ساخت و انتشار Worker</small></div></li>
+            <li><span>✓</span><div><b>Workers KV Storage · Edit</b><small>ساخت فضای ذخیره‌سازی</small></div></li>
+            <li><span>✓</span><div><b>Account Settings · Read</b><small>تشخیص خودکار حساب Cloudflare</small></div></li>
+          </ul>
+        </div>
+
+        <ol class="steps-mini">
+          <li>روی دکمه «ساخت توکن آماده» بزن.</li>
+          <li>در صفحه Cloudflare، دسترسی‌ها را بررسی کن و در صورت امکان محدوده را به حساب موردنظرت محدود کن.</li>
+          <li>تاریخ انقضا را روی یک روز بگذار و توکن را بساز.</li>
+          <li>توکن نمایش‌داده‌شده را کپی کن، به این صفحه برگرد و در فرم سمت راست وارد کن.</li>
+        </ol>
+
+        <a class="btn btn-token btn-block" id="create-token-button" href="https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_kv_storage%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%5D&accountId=*&zoneId=all&name=YotubeSendBotInstaller" target="_blank" rel="noopener noreferrer">
+          <span>ساخت توکن آماده در Cloudflare</span><span aria-hidden="true">↗</span>
+        </a>
+        <p class="token-footnote">Cloudflare توکن را فقط یک بار نمایش می‌دهد. آن را در اختیار هیچ‌کس نگذار و پس از پایان نصب Revoke کن.</p>
+      </article>
+    </section>
+
+    <section id="progress-card" class="progress-card hidden" aria-live="polite">
+      <div class="progress-top">
+        <span class="progress-ring" id="progress-ring"></span>
+        <div><strong id="progress-title">در حال نصب ربات…</strong><small id="progress-detail">ارتباط با Cloudflare و ساخت منابع در حال انجام است.</small></div>
+      </div>
+      <div class="progress-track"><span></span></div>
+    </section>
+
+    <section id="result-card" class="result-card hidden" aria-live="polite">
+      <div class="result-icon" id="result-icon">✓</div>
+      <h2 id="result-title">ربات نصب شد</h2>
+      <p id="result-message"></p>
+      <div id="result-worker-row" class="result-row">
+        <span>نشانی Worker</span>
+        <a id="worker-url" href="#" target="_blank" rel="noopener noreferrer"></a>
+        <button id="copy-worker" type="button">کپی</button>
+      </div>
+      <div class="result-meta" id="result-meta"></div>
+      <div class="owner-hint" id="owner-hint">برای ثبت Owner، گفت‌وگوی خصوصی ربات بله را باز کن و رمز مدیر اصلی را به‌صورت یک پیام مستقل بفرست.</div>
+      <button class="btn btn-ghost btn-block" id="reset-form" type="button">نصب یک ربات دیگر</button>
+    </section>
+
+    <footer>
+      <span>Yotube Send Bot · GPL-3.0-or-later</span>
+      <a href="https://github.com/ahb1390/Yotube_Send_Bot" target="_blank" rel="noopener noreferrer">مشاهده مخزن پروژه ↗</a>
+    </footer>
+  </main>
+</body>
+</html>

@@ -1,8 +1,0 @@
-name = "youtube-send-bot-installer"
-pages_build_output_dir = "./public"
-compatibility_date = "2026-12-29"
-
-[[durable_objects.bindings]]
-name = "INSTALL_JOBS"
-class_name = "InstallJob"
-script_name = "ytsb-installer-jobs"
