@@ -46,7 +46,7 @@ npx wrangler deploy --config installer-jobs/wrangler.toml
 https://ytsb-installer-jobs.<YOUR-SUBDOMAIN>.workers.dev/health
 ~~~
 
-اگر نام Worker را تغییر دادی، مقدار `script_name` در فایل `installer/wrangler.toml` را هم عوض کن.
+اگر نام Worker پردازشگر را تغییر دادی، مقدار `script_name` در فایل `installer/wrangler.toml` را هم عوض کن.
 
 ### ۳. OAuth Client بساز
 
@@ -100,10 +100,10 @@ cd installer
 npx wrangler pages project create
 ~~~
 
-نام پروژه را مثلاً `ytsb-installer` قرار بده. سپس:
+نام پروژه را مثلاً `youtube-send-bot-installer` قرار بده. سپس:
 
 ~~~sh
-npx wrangler pages deploy public --project-name=ytsb-installer
+npx wrangler pages deploy public --project-name=youtube-send-bot-installer
 ~~~
 
 فایل `installer/wrangler.toml` اتصال Durable Object خارجی را به Pages اعلام می‌کند. Wrangler باید همان فایل config را هنگام Deploy بخواند.
@@ -112,7 +112,7 @@ npx wrangler pages deploy public --project-name=ytsb-installer
 
 ~~~sh
 cd installer
-npx wrangler pages deploy public --project-name=ytsb-installer
+npx wrangler pages deploy public --project-name=youtube-send-bot-installer
 ~~~
 
 ### ۶. Binding پردازشگر را در Pages بررسی کن
