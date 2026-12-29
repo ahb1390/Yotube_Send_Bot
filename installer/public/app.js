@@ -88,7 +88,6 @@
       accountSelect.appendChild(option);
     }
 
-    accountSelect.addEventListener('change', updateAccountId);
     updateAccountId();
     if (expiresAt) {
       const date = new Date(expiresAt);
@@ -200,7 +199,7 @@
     urlWrap.appendChild(link);
     const details = document.createElement('div');
     details.className = 'result-meta';
-    details.textContent = 'Worker: ' + result.scriptName + ' | KV: ' + result.namespaceTitle + ' | Cron: ' + result.cron + ' | نسخه: ' + result.botVersion;
+    details.textContent = 'حساب: ' + (result.accountName || 'Cloudflare') + ' | Worker: ' + result.scriptName + ' | KV: ' + result.namespaceTitle + ' | Cron: ' + result.cron + ' | نسخه: ' + result.botVersion;
     const next = document.createElement('p');
     next.textContent = 'اکنون در بله گفت‌وگوی خصوصی ربات را باز کن و رمز مدیر اصلی را به‌صورت یک پیام مستقل بفرست تا Owner ثبت شود.';
     finalResult.replaceChildren(title, intro, urlWrap, details, next);

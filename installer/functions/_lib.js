@@ -120,25 +120,6 @@ export async function cloudflareRequest(token, path, options = {}) {
   return payload.result;
 }
 
-async function verifyCloudflareToken(token, accountId) {
-  try {
-    const result = await cloudflareRequest(token, '/user/tokens/verify');
-    if (!result || result.status !== 'active') {
-      throw new InstallerError('Cloudflare API Token فعال نیست یا منقضی شده است.', 400, 'CF_TOKEN_INACTIVE');
-    }
-    return result;
-  } catch (userTokenError) {
-    try {
-      const result = await cloudflareRequest(token, '/accounts/' + accountId + '/tokens/verify');
-      if (!result || result.status !== 'active') throw new Error('inactive');
-      return result;
-    } catch {
-      if (userTokenError instanceof InstallerError && userTokenError.code === 'CF_TOKEN_INACTIVE') throw userTokenError;
-      throw new InstallerError('Cloudflare API Token معتبر یا فعال نیست. توکن کوتاه‌مدت را دوباره بررسی کنید.', 400, 'CF_TOKEN_INVALID');
-    }
-  }
-}
-
 export async function getWorkersSubdomain(token, accountId) {
   try {
     const result = await cloudflareRequest(token, '/accounts/' + accountId + '/workers/subdomain');
@@ -368,6 +349,7 @@ export async function runInstallation(input, emit) {
     return {
       workerUrl,
       webhookUrl: workerUrl + '/webhook',
+      accountName: inspected.accountName,
       scriptName,
       namespaceTitle,
       namespaceId,

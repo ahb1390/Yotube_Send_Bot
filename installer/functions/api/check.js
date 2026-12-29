@@ -5,6 +5,7 @@ import {
   readInstallerInput,
   InstallerError
 } from '../_lib.js';
+import { OAuthError } from '../_oauth.js';
 import {
   listAuthorizedAccounts,
   readCloudflareSession
@@ -47,7 +48,7 @@ export async function onRequestPost({ request, env }) {
       warnings
     });
   } catch (error) {
-    const known = error instanceof InstallerError;
+    const known = error instanceof InstallerError || error instanceof OAuthError;
     return jsonResponse({
       ok: false,
       error: known ? error.message : 'بررسی اتصال‌ها با خطای غیرمنتظره روبه‌رو شد.'

@@ -5,6 +5,7 @@ import {
   runInstallation,
   InstallerError
 } from '../_lib.js';
+import { OAuthError } from '../_oauth.js';
 import {
   listAuthorizedAccounts,
   readCloudflareSession
@@ -25,7 +26,7 @@ export async function onRequestPost({ request, env }) {
       throw new InstallerError('حساب انتخاب‌شده در مجوز Cloudflare این نشست نیست. دوباره وارد شوید.', 403, 'ACCOUNT_NOT_AUTHORIZED');
     }
   } catch (error) {
-    const known = error instanceof InstallerError;
+    const known = error instanceof InstallerError || error instanceof OAuthError;
     return jsonResponse({
       ok: false,
       error: known ? error.message : 'درخواست نصب معتبر نیست.'
