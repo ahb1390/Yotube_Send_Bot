@@ -41,7 +41,6 @@
 
 ## روش اول: نصب خودکار
 
-<badge></badge>
 
 نصاب خودکار از GitHub Pages در دسترس است:
 
@@ -380,16 +379,16 @@ https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev/webhook
 ```bash
 read -r -p "Worker URL (without trailing slash): " WORKER_URL
 read -r -s -p "Bale bot token: " BALE_TOKEN
-printf '\\n'
+printf '\n'
 
 WORKER_URL=$(printf '%s' "$WORKER_URL" | sed 's:/*$::')
 
-curl --fail-with-body --silent --show-error \\
-  -X POST "https://tapi.bale.ai/bot$BALE_TOKEN/setWebhook" \\
-  -H "Content-Type: application/json" \\
-  --data-binary "{\\"url\\":\\"$WORKER_URL/webhook\\"}"
+curl --fail-with-body --silent --show-error \
+  -X POST "https://tapi.bale.ai/bot$BALE_TOKEN/setWebhook" \
+  -H "Content-Type: application/json" \
+  --data-binary "{\"url\":\"$WORKER_URL/webhook\"}"
 
-printf '\\n'
+printf '\n'
 ```
 
 در پاسخ موفق، مقدار `ok` باید `true` باشد.
@@ -397,9 +396,9 @@ printf '\\n'
 برای بررسی وضعیت Webhook:
 
 ```bash
-curl --fail-with-body --silent --show-error \\
+curl --fail-with-body --silent --show-error \
   "https://tapi.bale.ai/bot$BALE_TOKEN/getWebhookInfo"
-printf '\\n'
+printf '\n'
 unset BALE_TOKEN WORKER_URL
 ```
 
