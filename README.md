@@ -73,7 +73,7 @@ Yotube_Send_Bot یک ربات متن‌باز است که کانال‌های ی
 
 ### نصب خودکار
 
-برای راه‌اندازی بدون ساخت دستی Worker، KV، Secretها، Cron و Webhook، [راهنمای نصب‌کننده خودکار Cloudflare Pages](installer/README.md) را ببینید. این ابزار یک پروژه مستقل است و کد اجرایی ربات را تغییر نمی‌دهد.
+برای راه‌اندازی بدون ساخت دستی Worker، KV، Secretها، Cron و Webhook، [راهنمای نصب‌کننده خودکار Cloudflare Pages](installer/README.md) را ببینید. این ابزار از OAuth برای ورود Cloudflare و یک Worker پردازشگر با Durable Object برای ادامه نصب و نگهداری گزارش مرحله‌ای استفاده می‌کند. کد اجرایی ربات تغییر نمی‌کند.
 
 ### Owner و مدیران
 
