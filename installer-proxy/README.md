@@ -33,6 +33,7 @@ window.YTSB_INSTALLER_API = "https://ytsb-installer-proxy.YOUR-SUBDOMAIN.workers
 - Account / Workers KV Storage / Edit
 - Account / Account Settings / Read
 - User / Memberships / Read (برای تشخیص خودکار Account ID)
+- User / User Details / Read (برای احراز دسترسی در مسیر تشخیص حساب)
 
 کاربر باید تاریخ انقضا را در فرم Cloudflare روی یک روز تنظیم کند. لینک قالب فقط فیلدهای فرم ساخت توکن را از پیش پر می‌کند؛ کاربر همچنان باید در Cloudflare ساخت توکن را تأیید کند.
 
@@ -48,7 +49,7 @@ window.YTSB_INSTALLER_API = "https://ytsb-installer-proxy.YOUR-SUBDOMAIN.workers
 - درخواست‌های نصب فقط از Originهای موجود در `ALLOWED_ORIGINS` پذیرفته می‌شوند.
 - محدودیت تلاش best-effort بر اساس IP اعمال می‌شود.
 - Cloudflare API Token به Worker نصب‌شده منتقل نمی‌شود؛ فقط `BALE_TOKEN` و `ADMIN_PASS` به‌صورت Secret در Worker نهایی ثبت می‌شوند.
-- اگر Account ID خالی باشد، نصاب ابتدا از endpoint رسمی /memberships و با مجوز User / Memberships / Read حساب‌های قابل دسترس را شناسایی می‌کند؛ اگر چند حساب در دسترس باشد، فهرست آن‌ها را برمی‌گرداند. در صورت نبود این مجوز، مسیر فهرست حساب‌ها نیز به‌عنوان راه جایگزین امتحان می‌شود و امکان واردکردن دستی Account ID باقی می‌ماند.
+- اگر Account ID خالی باشد، نصاب ابتدا از endpoint رسمی /memberships و با مجوزهای User / Memberships / Read و User / User Details / Read حساب‌های قابل دسترس را شناسایی می‌کند؛ اگر چند حساب در دسترس باشد، فهرست آن‌ها را برمی‌گرداند. در صورت ردشدن درخواست به‌دلیل احراز هویت یا مجوز، جزئیات همان درخواست نمایش داده می‌شود و امکان واردکردن دستی Account ID باقی می‌ماند.
 - خطاهای 403 از Cloudflare با مرحله نصب، endpoint، HTTP status، کد و پیام API به صفحه نتیجه منتقل می‌شوند تا علت ردشدن درخواست مبهم نماند.
 - نصب‌کننده یک نام تصادفی برای Worker و KV می‌سازد تا منابع قبلی بازنویسی نشوند.
 - اگر نصب پیش از ثبت Webhook شکست بخورد، برای حذف منابع ایجادشده در همان تلاش اقدام می‌کند. اگر ثبت Webhook شروع شده باشد، منابع نگه داشته می‌شوند تا نشانی وبهوک به Worker حذف‌شده اشاره نکند.
