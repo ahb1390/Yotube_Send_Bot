@@ -375,6 +375,7 @@ async function install(input) {
   let scriptCreated = false;
   let webhookAttempted = false;
   let workerUrl = null;
+  let namespaceTitle = null;
   let oldWebhookUrl = "";
 
   try {
@@ -391,7 +392,7 @@ async function install(input) {
 
     const suffix = randomHex(6);
     scriptName = "ytsb-" + suffix;
-    const namespaceTitle = "YOUTUBE_BALE_DB_" + suffix.toUpperCase();
+    namespaceTitle = "YOUTUBE_BALE_DB_" + suffix.toUpperCase();
 
     const namespace = await createNamespace(token, account.id, namespaceTitle);
     namespaceId = namespace.id;
@@ -446,7 +447,14 @@ async function install(input) {
       await cleanup(token, account.id, scriptName, scriptCreated, namespaceId);
     }
     if (error instanceof InstallError) {
-      if (error.details && workerUrl && !error.details.workerUrl) error.details.workerUrl = workerUrl;
+      if (webhookAttempted && workerUrl) {
+        error.details = {
+          ...(error.details || {}),
+          workerUrl,
+          scriptName,
+          namespaceTitle
+        };
+      }
       throw error;
     }
     throw new InstallError("نصب با خطای غیرمنتظره متوقف شد. دوباره تلاش کن؛ اگر Worker قبلاً ساخته شده، قبل از تکرار آن را بررسی کن.", 502, "UNEXPECTED_INSTALL_ERROR");
