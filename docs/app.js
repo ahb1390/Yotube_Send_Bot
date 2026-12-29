@@ -124,6 +124,12 @@
     if (data.errorCode) meta.push('کد خطا: ' + data.errorCode);
     const diagnostic = diagnosticSummary(data);
     if (diagnostic) meta.push(diagnostic);
+    if (data.health) {
+      meta.push('تست سلامت: ' + (data.health.attempts || 0) + ' تلاش در ' + Math.round((data.health.elapsedMs || 0) / 1000) + ' ثانیه');
+      if (data.health.httpStatus) meta.push('HTTP: ' + data.health.httpStatus);
+      if (data.health.responseBody) meta.push('پاسخ: ' + data.health.responseBody);
+      if (data.health.networkError) meta.push('خطای شبکه: ' + data.health.networkError);
+    }
     $('result-meta').textContent = meta.join(' · ');
     $('owner-hint').classList.add('hidden');
   }
