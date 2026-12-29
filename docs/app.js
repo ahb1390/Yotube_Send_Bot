@@ -116,7 +116,9 @@
     resultCard.classList.remove('hidden', 'failed');
     $('result-icon').textContent = '✓';
     $('result-title').textContent = 'ربات با موفقیت نصب شد';
-    $('result-message').textContent = 'Worker منتشر شد، فضای KV و Secretها تنظیم شدند، Cron فعال شد و Webhook بله تأیید شد.';
+    $('result-message').textContent = data.previousWebhookReplaced
+      ? 'Worker منتشر شد، فضای KV و Secretها تنظیم شدند، Cron فعال شد و Webhook قبلی بله با نشانی جدید جایگزین و تأیید شد.'
+      : 'Worker منتشر شد، فضای KV و Secretها تنظیم شدند، Cron فعال شد و Webhook بله تأیید شد.';
     $('result-worker-row').classList.remove('hidden');
     $('worker-url').href = data.workerUrl;
     $('worker-url').textContent = data.workerUrl;
