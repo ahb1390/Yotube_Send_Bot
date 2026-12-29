@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#111827">
+  <meta name="description" content="نصب خودکار ربات متن‌باز YouTube Send Bot روی حساب Cloudflare شما">
+  <title>نصب خودکار | Yotube Send Bot</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Yotube Send Bot">
+        <span class="brand-mark">Y</span>
+        <span><strong>Yotube Send Bot</strong><small>نصب‌کننده خودکار</small></span>
+      </a>
+      <a class="github-link" href="https://github.com/ahb1390/Yotube_Send_Bot" target="_blank" rel="noopener noreferrer">مشاهده مخزن <span aria-hidden="true">↗</span></a>
+    </header>
+
+    <section class="intro">
+      <div class="eyebrow"><span class="pulse"></span> راه‌اندازی مستقل روی Cloudflare</div>
+      <h1>رباتت را خودت نصب کن.</h1>
+      <p>اطلاعات حساب خودت را وارد کن؛ Worker، فضای KV، Secretها، زمان‌بندی و Webhook به‌صورت خودکار تنظیم می‌شوند.</p>
+      <div class="intro-tags"><span>بدون سرور جداگانه</span><span>بدون نصب دستی کد</span><span>نسخه ثابت و کنترل‌شده</span></div>
+    </section>
+
+    <section class="main-card" aria-labelledby="form-title">
+      <div class="card-heading">
+        <div><div class="step-kicker">مرحله ۰۱ / اطلاعات اتصال</div><h2 id="form-title">اتصال حساب‌ها</h2><p>اطلاعات فقط برای نصب در حساب‌های خودت استفاده می‌شوند.</p></div>
+        <div class="lock-mark" aria-hidden="true">⌑</div>
+      </div>
+
+      <form id="installer-form" autocomplete="off">
+        <div class="field">
+          <label for="account-id">Cloudflare Account ID</label>
+          <input id="account-id" name="accountId" type="text" spellcheck="false" autocapitalize="off" placeholder="۳۲ نویسه شناسه حساب" required maxlength="32">
+          <small>از صفحه Overview حساب Cloudflare قابل مشاهده است.</small>
+        </div>
+
+        <div class="field">
+          <label for="cloudflare-token">Cloudflare API Token</label>
+          <input id="cloudflare-token" name="cloudflareToken" type="password" autocomplete="new-password" spellcheck="false" placeholder="توکن محدود و کوتاه‌مدت" required>
+          <small>روی Account فقط دسترسی Workers Scripts Write و Workers KV Storage Write لازم است. زمان انقضا را حدود یک روز تنظیم کن.</small>
+        </div>
+
+        <div class="field">
+          <label for="bale-token">توکن ربات بله</label>
+          <input id="bale-token" name="baleToken" type="password" autocomplete="new-password" spellcheck="false" placeholder="توکن دریافتی از بله" required>
+        </div>
+
+        <div class="field">
+          <label for="admin-pass">رمز مدیر اصلی ربات</label>
+          <input id="admin-pass" name="adminPass" type="password" autocomplete="new-password" placeholder="حداقل ۱۰ نویسه" required minlength="10" maxlength="128">
+          <small>این رمز به‌عنوان Secret در Worker قرار می‌گیرد و برای ثبت Owner و ورود مدیران استفاده می‌شود.</small>
+        </div>
+
+        <div class="security-note">
+          <span class="note-icon" aria-hidden="true">!</span>
+          <div><strong>نکته امنیتی</strong><p>اطلاعات محرمانه در مرورگر ذخیره نمی‌شوند و در URL قرار نمی‌گیرند. برای نصب به Pages Function فرستاده می‌شوند و فقط هنگام اجرای همین درخواست پردازش می‌شوند. فقط از نسخه‌ای استفاده کن که خودت یا فرد مورداعتماد Deploy کرده است؛ مدیر سایت می‌تواند هنگام پردازش به این اطلاعات دسترسی فنی داشته باشد.</p></div>
+        </div>
+
+        <button class="button button-secondary" id="check-button" type="button"><span>بررسی اتصال‌ها</span><span aria-hidden="true">←</span></button>
+        <div id="check-result" class="notice hidden" role="status" aria-live="polite"></div>
+
+        <label class="consent"><input id="consent" type="checkbox"><span>تأیید می‌کنم این حساب‌ها متعلق به من هستند و اجازه ساخت Worker، KV، Secretها، زمان‌بندی و ثبت Webhook را می‌دهم.</span></label>
+        <button class="button button-primary" id="install-button" type="submit" disabled><span>شروع نصب خودکار</span><span aria-hidden="true">↗</span></button>
+      </form>
+    </section>
+
+    <section id="progress-card" class="progress-card hidden" aria-labelledby="progress-title">
+      <div class="card-heading compact">
+        <div><div class="step-kicker">مرحله ۰۲ / اجرای نصب</div><h2 id="progress-title">وضعیت راه‌اندازی</h2></div>
+        <span id="progress-state" class="state-chip">در حال اجرا</span>
+      </div>
+      <ol id="progress-list" class="progress-list" aria-live="polite"></ol>
+      <div id="final-result" class="final-result hidden"></div>
+    </section>
+
+    <section class="how-card">
+      <h2>نصاب چه کارهایی انجام می‌دهد؟</h2>
+      <div class="how-grid">
+        <div><span>۰۱</span><strong>اعتبارسنجی</strong><small>Cloudflare و ربات بله</small></div>
+        <div><span>۰۲</span><strong>ساخت منابع</strong><small>KV و Worker اختصاصی</small></div>
+        <div><span>۰۳</span><strong>تنظیمات</strong><small>Secret و Cron Trigger</small></div>
+        <div><span>۰۴</span><strong>تحویل</strong><small>Webhook و آزمایش نهایی</small></div>
+      </div>
+    </section>
+
+    <footer><span>نرم‌افزار آزاد تحت مجوز GPL-3.0-or-later</span><span>کد منبع و راهنمای نصب در GitHub</span></footer>
+  </main>
+</body>
+</html>
