@@ -347,13 +347,20 @@ async function ensureWorkersSubdomain(token, accountId) {
       return subdomain;
     } catch (error) {
       lastError = error;
+      // Permission and authentication errors cannot be fixed by retrying a new subdomain.
+      if (error instanceof InstallError && (error.status === 401 || error.status === 403)) {
+        throw error;
+      }
     }
   }
   throw new InstallError(
     "زیردامنه workers.dev در این حساب فعال نیست و ساخت خودکار آن ممکن نشد. یک‌بار در داشبورد Cloudflare از بخش Workers & Pages آن را فعال کن و دوباره نصب را انجام بده.",
     400,
     "WORKERS_SUBDOMAIN_FAILED",
-    { hint: safeText(lastError && lastError.message, 180) }
+    {
+      hint: safeText(lastError && lastError.message, 180),
+      diagnostic: publicCloudflareDiagnostic(lastError)
+    }
   );
 }
 
@@ -583,7 +590,7 @@ export default {
         errorCode: known ? error.code : "UNEXPECTED_ERROR",
         accounts: known && error.details && Array.isArray(error.details.accounts) ? error.details.accounts : undefined,
         workerUrl: known && error.details && error.details.workerUrl ? error.details.workerUrl : undefined,
-        diagnostic: known ? publicCloudflareDiagnostic(error) : null,
+        diagnostic: known ? (publicCloudflareDiagnostic(error) || (error.details && error.details.diagnostic) || null) : null,
         diagnostics: known && error.details && Array.isArray(error.details.diagnostics) ? error.details.diagnostics : undefined
       }, known ? error.status : 500, cors || {});
     }
