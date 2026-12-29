@@ -197,12 +197,20 @@ Owner می‌تواند در بخش «کارهای ناموفق و نیازمن�
 ~~~text
 Yotube_Send_Bot/
 ├── worker.js
+├── installer/
+│   ├── functions/
+│   ├── public/
+│   ├── wrangler.toml
+│   └── README.md
+├── installer-jobs/
+│   ├── worker.js
+│   └── wrangler.toml
 ├── README.md
 ├── INSTALL.md
 └── LICENSE
 ~~~
 
-در نسخه فعلی، پروژه به package.json، مرحله Build یا فایل پیکربندی Wrangler نیاز ندارد؛ نصب مستندشده از طریق ویرایشگر داشبورد Cloudflare انجام می‌شود.
+خود ربات همچنان یک Worker مستقل و بدون مرحله Build است. نصب‌کننده خودکار، جدا از ربات، از Cloudflare Pages Functions و یک Worker پردازشگر با Durable Object استفاده می‌کند؛ استقرار این دو بخش به Wrangler و تنظیمات شرح‌داده‌شده در `installer/README.md` نیاز دارد.
 
 ## حریم خصوصی و امنیت
 
