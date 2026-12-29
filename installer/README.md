@@ -12,11 +12,11 @@
 | گزینه | مقدار |
 |---|---|
 | Root directory | `installer` |
-| Build command | خالی / بدون دستور |
+| Build command | `exit 0` |
 | Build output directory | `public` |
 | Framework preset | None |
 
-پوشه `functions` باید در ریشه پروژه Pages باشد؛ آن را داخل `public` قرار ندهید. Cloudflare فایل‌های `public` را به‌عنوان فایل ایستا و مسیرهای `functions` را به‌عنوان Pages Functions منتشر می‌کند.
+پوشه `functions` باید در ریشه پروژه Pages باشد؛ آن را داخل `public` قرار ندهید. Cloudflare فایل‌های `public` را به‌عنوان فایل ایستا و مسیرهای `functions` را به‌عنوان Pages Functions منتشر می‌کند. برای پروژه‌های بدون Build که Pages Functions دارند، طبق راهنمای Cloudflare دستور `exit 0` را به‌عنوان Build command وارد کنید.
 
 پس از Deploy، نشانی Pages را باز کنید. نیازی به Environment Variable، دیتابیس، Node.js یا سرویس خارجی دیگر برای خود نصب‌کننده نیست.
 
