@@ -25,6 +25,13 @@
       adminPass: fields.adminPass.value
     };
   }
+  function checkPayload() {
+    return {
+      accountId: fields.accountId.value,
+      cloudflareToken: fields.cloudflareToken.value,
+      baleToken: fields.baleToken.value
+    };
+  }
   function showNotice(message, kind) {
     checkResult.textContent = message;
     checkResult.className = 'notice ' + kind;
@@ -55,14 +62,14 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
         cache: 'no-store',
-        body: JSON.stringify(payload())
+        body: JSON.stringify(checkPayload())
       });
       const result = await response.json();
       if (!response.ok || !result.ok) {
         showNotice(result.error || 'بررسی اتصال‌ها موفق نبود.', 'error');
         return false;
       }
-      checked = true;
+      checked = !result.checks.webhookConfigured;
       const botName = result.checks.baleBot.username
         ? result.checks.baleBot.name + ' (@' + result.checks.baleBot.username + ')'
         : result.checks.baleBot.name;
@@ -70,8 +77,8 @@
       if (result.tokenExpiresOn) message += '\nانقضای توکن Cloudflare: ' + result.tokenExpiresOn;
       if (result.warnings && result.warnings.length) message += '\n' + result.warnings.join('\n');
       showNotice(message, result.warnings && result.warnings.length ? 'warning' : 'success');
-      installButton.disabled = !consent.checked;
-      return true;
+      installButton.disabled = !checked || !consent.checked;
+      return checked;
     } catch {
       showNotice('ارتباط با نصب‌کننده برقرار نشد. اتصال اینترنت را بررسی کنید.', 'error');
       return false;

@@ -42,7 +42,7 @@ export function assertSameOrigin(request) {
   }
 }
 
-export async function readInstallerInput(request) {
+export async function readInstallerInput(request, { requireAdminPass = true } = {}) {
   if (!(request.headers.get('Content-Type') || '').toLowerCase().includes('application/json')) {
     throw new InstallerError('فرمت درخواست معتبر نیست.', 415);
   }
@@ -52,10 +52,10 @@ export async function readInstallerInput(request) {
   let raw;
   try { raw = await request.json(); }
   catch { throw new InstallerError('اطلاعات فرم قابل خواندن نیست.', 400); }
-  return validateInstallerInput(raw);
+  return validateInstallerInput(raw, requireAdminPass);
 }
 
-export function validateInstallerInput(raw) {
+export function validateInstallerInput(raw, requireAdminPass = true) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new InstallerError('اطلاعات فرم معتبر نیست.', 400);
   }
@@ -73,7 +73,7 @@ export function validateInstallerInput(raw) {
   if (!/^[A-Za-z0-9:_-]{8,512}$/.test(baleToken)) {
     throw new InstallerError('توکن بله خالی یا دارای نویسه نامعتبر است.', 400, 'INVALID_BALE_TOKEN');
   }
-  if (adminPass.length < 10 || adminPass.length > 128 || /[\u0000-\u001f\u007f]/.test(adminPass)) {
+  if (requireAdminPass && (adminPass.length < 10 || adminPass.length > 128 || /[\u0000-\u001f\u007f]/.test(adminPass))) {
     throw new InstallerError('رمز مدیر باید بین ۱۰ تا ۱۲۸ نویسه و بدون نویسه کنترلی باشد.', 400, 'INVALID_ADMIN_PASS');
   }
   return { accountId, cloudflareToken, baleToken, adminPass };

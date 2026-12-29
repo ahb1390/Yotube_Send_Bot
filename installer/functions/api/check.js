@@ -9,7 +9,7 @@ import {
 export async function onRequestPost({ request }) {
   try {
     assertSameOrigin(request);
-    const input = await readInstallerInput(request);
+    const input = await readInstallerInput(request, { requireAdminPass: false });
     const result = await inspectCredentials(input);
     const warnings = [];
 
