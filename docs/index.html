@@ -115,18 +115,19 @@
             <li><span>✓</span><div><b>Workers Scripts · Edit</b><small>ساخت و انتشار Worker</small></div></li>
             <li><span>✓</span><div><b>Workers KV Storage · Edit</b><small>ساخت فضای ذخیره‌سازی</small></div></li>
             <li><span>✓</span><div><b>Account Settings · Read</b><small>بررسی حساب و تنظیمات Workers</small></div></li>
-            <li><span>✓</span><div><b>User · Memberships · Read</b><small>تشخیص خودکار Account ID</small></div></li>
+            <li><span>✓</span><div><b>User · Memberships · Read</b><small>خواندن عضویت‌های حساب برای تشخیص Account ID</small></div></li>
+            <li><span>✓</span><div><b>User · User Details · Read</b><small>خواندن مشخصات حساب کاربری برای احراز دسترسی</small></div></li>
           </ul>
         </div>
 
         <ol class="steps-mini">
           <li>روی دکمه «ساخت توکن آماده» بزن.</li>
-          <li>در صفحه Cloudflare، دسترسی‌ها را بررسی کن و در صورت امکان محدوده را به حساب موردنظرت محدود کن.</li>
+          <li>در صفحه Cloudflare، وجود هر پنج مجوز را بررسی کن؛ به‌خصوص دو مجوز بخش User را. در صورت امکان محدوده Account را هم به حساب موردنظرت محدود کن.</li>
           <li>تاریخ انقضا را روی یک روز بگذار و توکن را بساز.</li>
           <li>توکن نمایش‌داده‌شده را کپی کن، به این صفحه برگرد و در فرم سمت راست وارد کن.</li>
         </ol>
 
-        <a class="btn btn-token btn-block" id="create-token-button" href="https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_kv_storage%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22memberships%22%2C%22type%22%3A%22read%22%7D%5D&accountId=*&zoneId=all&name=YotubeSendBotInstaller" target="_blank" rel="noopener noreferrer">
+        <a class="btn btn-token btn-block" id="create-token-button" href="https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_kv_storage%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22memberships%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22user_details%22%2C%22type%22%3A%22read%22%7D%5D&accountId=*&zoneId=all&name=YotubeSendBotInstaller" target="_blank" rel="noopener noreferrer">
           <span>ساخت توکن آماده در Cloudflare</span><span aria-hidden="true">↗</span>
         </a>
         <p class="token-footnote">Cloudflare توکن را فقط یک بار نمایش می‌دهد. آن را در اختیار هیچ‌کس نگذار و پس از پایان نصب Revoke کن.</p>
